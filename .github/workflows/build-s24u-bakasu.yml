@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       bakasu_repo:
-        description: "BakaSU GitHub repo URL (leave 'auto' to read from your fork’s scripts)"
+        description: "BakaSU GitHub repo URL (leave 'auto' to read from your fork's scripts)"
         required: true
         default: "auto"
       bakasu_ref:
@@ -33,14 +33,15 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y bc bison build-essential ccache curl flex git \
-            libelf-dev libssl-dev python3 zip unzip cpio lz4 zstd
+            libelf-dev libssl-dev perl python3 rsync zip unzip cpio lz4 zstd
 
       - name: Download AOSP Clang toolchain
         run: |
           mkdir -p clang
-          curl -L "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r522817.tar.gz" -o clang.tar.gz
+          curl -fL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r522817.tar.gz" -o clang.tar.gz
           tar -xzf clang.tar.gz -C clang
           rm clang.tar.gz
+          ./clang/bin/clang --version
 
       - name: Clone WhySooooFurious kernel_e3q source
         run: |
@@ -68,9 +69,12 @@ jobs:
           git config user.name "github-actions"
           git config user.email "actions@github.com"
           OLD_NM_COMMITS=$(git log -n 40 --grep="nomount" -i --format="%H" || true)
-          for c in $OLD_NM_COMMITS; do
-            git revert --no-commit "$c" || git reset --hard HEAD
-          done
+          if [ -n "$OLD_NM_COMMITS" ]; then
+            git revert --no-commit $OLD_NM_COMMITS || {
+              git revert --abort 2>/dev/null || true
+              git reset --hard HEAD
+            }
+          fi
           sed -i '/fs\/nomount\/Kconfig/d' fs/Kconfig || true
           sed -i '/nomount\//d' fs/Makefile || true
 
@@ -238,13 +242,24 @@ jobs:
                   sys_c.write_text(src[:m.start()] + decl + m.group(1) + hook + src[m.end():], encoding="utf-8")
                   print("Patched ksu_handle_setresuid in kernel/sys.c")
 
-          # 2) fs/exec.c -> direct ksu_handle_execveat (remove any ksu_execveat_hook / sucompat guard)
+          # 2) fs/exec.c -> direct ksu_handle_execveat (safely collapse if/else ksu_execveat_hook)
           exec_c = root / "fs/exec.c"
           if exec_c.is_file():
               src = exec_c.read_text(encoding="utf-8", errors="ignore")
-              src = re.sub(r"^.*ksu_execveat_hook.*\n", "", src, flags=re.MULTILINE)
               src = re.sub(
-                  r"ksu_handle_execveat_sucompat\s*\([^;]+\);",
+                  r"^[ \t]*extern\s+bool\s+ksu_execveat_hook[^;]*;\s*\n",
+                  "",
+                  src,
+                  flags=re.MULTILINE,
+              )
+              src = re.sub(
+                  r"if\s*\(\s*(?:un)?likely\s*\(\s*ksu_execveat_hook\s*\)\s*\)\s*\{?\s*ksu_handle_execveat\s*\([^;]+\)\s*;\s*\}?\s*else\s*\{?\s*ksu_handle_execveat_sucompat\s*\([^;]+\)\s*;\s*\}?",
+                  "ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);",
+                  src,
+                  flags=re.DOTALL,
+              )
+              src = re.sub(
+                  r"ksu_handle_execveat_sucompat\s*\([^;]+\)\s*;",
                   "ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);",
                   src,
               )
@@ -267,7 +282,7 @@ jobs:
                       src = src[:err_m.start()] + decl + err_m.group(1) + hook + src[err_m.end():]
                   else:
                       src = src[:fn_m.start()] + decl + fn_m.group(1) + hook + src[fn_m.end():]
-              elif "extern int ksu_handle_execveat(" not in src:
+              elif "ksu_handle_execveat" not in src.split("do_execveat_common")[0]:
                   fn_m = re.search(r"((?:static\s+)?int\s+do_execveat_common\s*\([^)]*\)\s*\{)", src)
                   if fn_m:
                       decl = (
@@ -352,7 +367,7 @@ jobs:
                       "(sed -E '"
                       r"s/^(CONFIG_(?:KSU|BBG|NOMOUNT|TMPFS_XATTR|IP6_NF_NAT|WIREGUARD)[A-Z0-9_]*)=.*/# \1 is not set/; "
                       r"s/^CONFIG_DEFAULT_BBR=y/# CONFIG_DEFAULT_BBR is not set/; "
-                      r’s/^CONFIG_DEFAULT_TCP_CONG=.*/CONFIG_DEFAULT_TCP_CONG="cubic"/'
+                      r's/^CONFIG_DEFAULT_TCP_CONG=.*/CONFIG_DEFAULT_TCP_CONG="cubic"/'
                       "' $< | $(KGZIP) -n -f -9 > $@)"
                   )
                   mtxt_new, count = re.subn(
@@ -414,10 +429,34 @@ jobs:
             -e CONFIG_TCP_CONG_BBR \
             -e CONFIG_DEFAULT_BBR \
             --set-str CONFIG_DEFAULT_TCP_CONG "bbr" \
+            -e CONFIG_NET_SCH_FQ \
+            -e CONFIG_DEFAULT_FQ \
+            --set-str CONFIG_DEFAULT_NET_SCH "fq" \
             -e CONFIG_TCP_PLB \
             -e CONFIG_WIREGUARD \
             -e CONFIG_IP_SET \
+            -e CONFIG_IP_SET_BITMAP_IP \
+            -e CONFIG_IP_SET_BITMAP_IPMAC \
+            -e CONFIG_IP_SET_BITMAP_PORT \
+            -e CONFIG_IP_SET_HASH_IP \
+            -e CONFIG_IP_SET_HASH_IPMARK \
+            -e CONFIG_IP_SET_HASH_IPPORT \
+            -e CONFIG_IP_SET_HASH_IPPORTIP \
+            -e CONFIG_IP_SET_HASH_IPPORTNET \
+            -e CONFIG_IP_SET_HASH_IPMAC \
+            -e CONFIG_IP_SET_HASH_MAC \
+            -e CONFIG_IP_SET_HASH_NETPORTNET \
+            -e CONFIG_IP_SET_HASH_NET \
+            -e CONFIG_IP_SET_HASH_NETNET \
+            -e CONFIG_IP_SET_HASH_NETPORT \
+            -e CONFIG_IP_SET_HASH_NETIFACE \
+            -e CONFIG_IP_SET_LIST_SET \
+            -e CONFIG_NETFILTER_XT_SET \
             -e CONFIG_NTSYNC \
+            -e CONFIG_F2FS_FS_COMPRESSION \
+            -e CONFIG_F2FS_FS_ZSTD \
+            -e CONFIG_F2FS_FS_LZ4 \
+            -e CONFIG_F2FS_FS_LZ4HC \
             -e CONFIG_WQ_POWER_EFFICIENT_DEFAULT \
             -e CONFIG_SUSPEND_SKIP_SYNC \
             -e CONFIG_PM_AUTOSLEEP \
@@ -431,6 +470,15 @@ jobs:
           fi
 
           make O=out olddefconfig
+
+          # Ensure baseband_guard is registered in CONFIG_LSM when CONFIG_BBG=y
+          if grep -q "^CONFIG_BBG=y" out/.config && grep -q "^CONFIG_LSM=" out/.config; then
+            if ! grep -q "baseband_guard" out/.config; then
+              CUR_LSM=$(grep "^CONFIG_LSM=" out/.config | sed -E 's/^CONFIG_LSM="(.*)"/\1/')
+              ./scripts/config --file out/.config --set-str CONFIG_LSM "${CUR_LSM},baseband_guard"
+              make O=out olddefconfig
+            fi
+          fi
 
           {
             echo "### S24 Ultra (`e3q`) BakaSU + NoMount-Suite Feature Verification"
@@ -457,9 +505,12 @@ jobs:
         run: |
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ak3_pack
           rm -rf ak3_pack/.git
-          sed -i 's/^supported.versions=.*/supported.versions=/g' ak3_pack/anykernel.sh
-          sed -i 's/^device.name1=.*/device.name1=e3q/g' ak3_pack/anykernel.sh
-          sed -i 's/^device.name2=.*/device.name2=SM-S928B/g' ak3_pack/anykernel.sh
+          sed -i 's/^do\.devicecheck=.*/do.devicecheck=0;/g' ak3_pack/anykernel.sh
+          sed -i 's/^supported\.versions=.*/supported.versions=/g' ak3_pack/anykernel.sh
+          sed -i 's/^device\.name1=.*/device.name1=e3q/g' ak3_pack/anykernel.sh
+          sed -i 's/^device\.name2=.*/device.name2=SM-S928B/g' ak3_pack/anykernel.sh
+          sed -i 's|^BLOCK=.*|BLOCK=auto;|g' ak3_pack/anykernel.sh
+          sed -i 's|^IS_SLOT_DEVICE=.*|IS_SLOT_DEVICE=0;|g' ak3_pack/anykernel.sh
           cp kernel_src/out/arch/arm64/boot/Image ak3_pack/Image
           cd ak3_pack && zip -r9 "$GITHUB_WORKSPACE/AnyKernel3-BakaSU-e3q.zip" *
 
