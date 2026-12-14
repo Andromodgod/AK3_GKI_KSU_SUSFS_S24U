@@ -3,6 +3,10 @@ name: Build S24 Ultra Kernel (BakaSU)
 on:
   workflow_dispatch:
     inputs:
+      bakasu_repo:
+        description: "BakaSU GitHub repo URL (leave 'auto' to read from your fork's scripts)"
+        required: true
+        default: "auto"
       bakasu_ref:
         description: "BakaSU branch, tag, or commit hash (default: main)"
         required: true
@@ -16,6 +20,11 @@ jobs:
   build:
     runs-on: ubuntu-22.04
     steps:
+      - name: Checkout AnyKernel3 fork
+        uses: actions/checkout@v4
+        with:
+          path: ak3_fork
+
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -34,32 +43,47 @@ jobs:
           git clone --depth=1 --recurse-submodules --shallow-submodules -b kernel_e3q \
             https://github.com/WhySooooFurious/android_kernel_samsung_sm8650.git kernel_src
 
-      - name: Replace KernelSU-Next with BakaSU (preserve fs/nomount & submodules)
-        working-directory: kernel_src
+      - name: Replace KernelSU-Next with BakaSU
         run: |
-          # Materialize fs/nomount if symlinked into KernelSU-Next before cleanup
+          set -ex
+
+          # Resolve exact BakaSU repo URL from ak3_fork scripts if set to 'auto'
+          BAKASU_REPO="${{ github.event.inputs.bakasu_repo }}"
+          if [ "$BAKASU_REPO" = "auto" ]; then
+            BAKASU_REPO=$(grep -rhoE 'https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]*[Bb]aka[A-Za-z0-9_.-]*' \
+              ak3_fork/scripts ak3_fork/.github 2>/dev/null | sed 's/\.git$//' | head -n1 || true)
+          fi
+
+          if [ -z "$BAKASU_REPO" ]; then
+            echo "Could not auto-detect BakaSU URL. Matching lines in fork:"
+            grep -rni "bakasu" ak3_fork/scripts ak3_fork/.github || true
+            exit 1
+          fi
+          echo "Using BakaSU repository: $BAKASU_REPO"
+
+          cd kernel_src
+
+          # Materialize fs/nomount if symlinked, then remove KernelSU-Next
           if [ -L fs/nomount ]; then
             NOMOUNT_TARGET=$(readlink -f fs/nomount)
             rm -f fs/nomount
             cp -r "$NOMOUNT_TARGET" fs/nomount
           fi
-
           rm -rf KernelSU KernelSU-Next drivers/kernelsu
 
-          # Fallback: populate fs/nomount if submodule was uninitialized
-          if [ ! -f fs/nomount/Kconfig ]; then
-            rm -rf fs/nomount
-            git clone --depth=1 https://github.com/maxsteeel/nomount.git nomount_tmp
-            if [ -f nomount_tmp/kernel/Kconfig ]; then
-              mv nomount_tmp/kernel fs/nomount
-            else
-              mv nomount_tmp fs/nomount
-            fi
-            rm -rf nomount_tmp fs/nomount/.git
+          # Clone BakaSU directly and checkout requested branch, tag, or commit
+          REF="${{ github.event.inputs.bakasu_ref }}"
+          if ! git clone --depth=1 --branch "$REF" "$BAKASU_REPO.git" KernelSU; then
+            git clone "$BAKASU_REPO.git" KernelSU
+            git -C KernelSU checkout "$REF"
           fi
 
-          curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/${{ github.event.inputs.bakasu_ref }}/kernel/setup.sh" \
-            | bash -s "${{ github.event.inputs.bakasu_ref }}"
+          # Link drivers/kernelsu and ensure single Kconfig/Makefile entries
+          ln -sf ../KernelSU/kernel drivers/kernelsu
+          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || \
+            sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          grep -q 'CONFIG_KSU' drivers/Makefile || \
+            echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
 
       - name: Configure S24 Ultra (oem/e3q_defconfig) and enforce all features
         working-directory: kernel_src
@@ -69,14 +93,12 @@ jobs:
           export LLVM=1
           export LLVM_IAS=1
 
-          # Load standalone oem/e3q_defconfig or layer Samsung SM8650 + e3q fragments
           if grep -q "^CONFIG_ARM64=y" arch/arm64/configs/oem/e3q_defconfig; then
             make O=out oem/e3q_defconfig
           else
             make O=out gki_defconfig vendor/pineapple_GKI.config oem/pineapple_sec_defconfig oem/e3q_defconfig
           fi
 
-          # Enforce BakaSU + SUSFS v2.4.0, NoMount, BBG, BBRv3, TCP PLB, WireGuard, IP_SET, ntsync
           ./scripts/config --file out/.config \
             -e CONFIG_KSU \
             -e CONFIG_KSU_SUSFS \
@@ -93,7 +115,6 @@ jobs:
             -e CONFIG_IP_SET \
             -e CONFIG_NTSYNC
 
-          # Match PixelOS A17 running kernel string (6.1.177-gbffc5f4c) for vendor .ko compatibility
           if [ "${{ github.event.inputs.match_rom_vermagic }}" = "true" ]; then
             ./scripts/config --file out/.config \
               -d CONFIG_LOCALVERSION_AUTO \
@@ -102,7 +123,6 @@ jobs:
 
           make O=out olddefconfig
 
-          # Print Kconfig verification summary
           {
             echo "### S24 Ultra (`e3q`) BakaSU Feature Verification"
             echo "| Kconfig Symbol | Resolved Value |"
