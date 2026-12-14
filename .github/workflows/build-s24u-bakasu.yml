@@ -11,6 +11,10 @@ on:
         description: "BakaSU branch, tag, or commit hash (default: main)"
         required: true
         default: "main"
+      nomount_ref:
+        description: "NoMount-Suite release tag or 'latest'"
+        required: true
+        default: "latest"
       match_rom_vermagic:
         description: "Lock version string to 6.1.177-gbffc5f4c for PixelOS modules"
         type: boolean
@@ -38,52 +42,58 @@ jobs:
           tar -xzf clang.tar.gz -C clang
           rm clang.tar.gz
 
-      - name: Clone WhySooooFurious kernel_e3q with submodules
+      - name: Clone WhySooooFurious kernel_e3q source
         run: |
-          git clone --depth=1 --recurse-submodules --shallow-submodules -b kernel_e3q \
+          git clone --depth=50 -b kernel_e3q \
             https://github.com/WhySooooFurious/android_kernel_samsung_sm8650.git kernel_src
 
-      - name: Replace KernelSU-Next with BakaSU
+      - name: Replace KernelSU-Next with BakaSU and clean stale NoMount
         run: |
           set -ex
 
-          # Resolve exact BakaSU repo URL from ak3_fork scripts if set to 'auto'
           BAKASU_REPO="${{ github.event.inputs.bakasu_repo }}"
           if [ "$BAKASU_REPO" = "auto" ]; then
             BAKASU_REPO=$(grep -rhoE 'https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]*[Bb]aka[A-Za-z0-9_.-]*' \
               ak3_fork/scripts ak3_fork/.github 2>/dev/null | sed 's/\.git$//' | head -n1 || true)
           fi
-
-          if [ -z "$BAKASU_REPO" ]; then
-            echo "Could not auto-detect BakaSU URL. Matching lines in fork:"
-            grep -rni "bakasu" ak3_fork/scripts ak3_fork/.github || true
-            exit 1
-          fi
+          [ -n "$BAKASU_REPO" ] || { echo "BakaSU repo URL not found"; exit 1; }
           echo "Using BakaSU repository: $BAKASU_REPO"
 
           cd kernel_src
 
-          # Materialize fs/nomount if symlinked, then remove KernelSU-Next
-          if [ -L fs/nomount ]; then
-            NOMOUNT_TARGET=$(readlink -f fs/nomount)
-            rm -f fs/nomount
-            cp -r "$NOMOUNT_TARGET" fs/nomount
-          fi
-          rm -rf KernelSU KernelSU-Next drivers/kernelsu
+          # Remove KernelSU-Next and dangling fs/nomount symlink
+          rm -rf KernelSU KernelSU-Next drivers/kernelsu fs/nomount
 
-          # Clone BakaSU directly and checkout requested branch, tag, or commit
+          # Revert any prior NoMount commit in kernel_e3q so NoMount-Suite applies cleanly
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          OLD_NM_COMMITS=$(git log -n 40 --grep="nomount" -i --format="%H" || true)
+          for c in $OLD_NM_COMMITS; do
+            git revert --no-commit "$c" || git reset --hard HEAD
+          done
+          sed -i '/fs\/nomount\/Kconfig/d' fs/Kconfig || true
+          sed -i '/nomount\//d' fs/Makefile || true
+
+          # Clone and link BakaSU
           REF="${{ github.event.inputs.bakasu_ref }}"
           if ! git clone --depth=1 --branch "$REF" "$BAKASU_REPO.git" KernelSU; then
             git clone "$BAKASU_REPO.git" KernelSU
             git -C KernelSU checkout "$REF"
           fi
 
-          # Link drivers/kernelsu and ensure single Kconfig/Makefile entries
           ln -sf ../KernelSU/kernel drivers/kernelsu
           grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || \
             sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
-          grep -q 'CONFIG_KSU' drivers/Makefile || \
+          grep -q 'kernelsu/' drivers/Makefile || \
             echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
+
+      - name: Integrate Bouteillepleine/NoMount-Suite
+        uses: ./ak3_fork/.github/actions/add-nomount
+        env:
+          COMMON: ${{ github.workspace }}/kernel_src
+          GKI_DEFCONFIG: ${{ github.workspace }}/kernel_src/arch/arm64/configs/oem/e3q_defconfig
+        with:
+          ref: ${{ github.event.inputs.nomount_ref }}
 
       - name: Configure S24 Ultra (oem/e3q_defconfig) and enforce all features
         working-directory: kernel_src
@@ -124,7 +134,7 @@ jobs:
           make O=out olddefconfig
 
           {
-            echo "### S24 Ultra (`e3q`) BakaSU Feature Verification"
+            echo "### S24 Ultra (`e3q`) BakaSU + NoMount-Suite Verification"
             echo "| Kconfig Symbol | Resolved Value |"
             echo "| :--- | :--- |"
             for sym in CONFIG_KSU CONFIG_KSU_SUSFS CONFIG_NOMOUNT CONFIG_BBG CONFIG_LSM \
