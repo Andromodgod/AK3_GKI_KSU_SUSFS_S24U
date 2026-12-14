@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       bakasu_repo:
-        description: "BakaSU GitHub repo URL (leave 'auto' to read from your fork's scripts)"
+        description: "BakaSU GitHub repo URL (leave 'auto' to read from your fork’s scripts)"
         required: true
         default: "auto"
       bakasu_ref:
@@ -352,7 +352,7 @@ jobs:
                       "(sed -E '"
                       r"s/^(CONFIG_(?:KSU|BBG|NOMOUNT|TMPFS_XATTR|IP6_NF_NAT|WIREGUARD)[A-Z0-9_]*)=.*/# \1 is not set/; "
                       r"s/^CONFIG_DEFAULT_BBR=y/# CONFIG_DEFAULT_BBR is not set/; "
-                      r's/^CONFIG_DEFAULT_TCP_CONG=.*/CONFIG_DEFAULT_TCP_CONG="cubic"/'
+                      r’s/^CONFIG_DEFAULT_TCP_CONG=.*/CONFIG_DEFAULT_TCP_CONG="cubic"/'
                       "' $< | $(KGZIP) -n -f -9 > $@)"
                   )
                   mtxt_new, count = re.subn(
