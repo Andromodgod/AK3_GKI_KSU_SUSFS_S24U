@@ -241,19 +241,36 @@ jobs:
                   return proto
               return default_proto
 
+          # 1) drivers/input/input.c -> ksu_handle_input_handle_event
           input_c = root / "drivers/input/input.c"
           if input_c.is_file():
               txt = input_c.read_text(encoding="utf-8", errors="ignore")
-              if "ksu_input_hook" in txt or "ksu_handle_input_handle_event" in txt:
-                  txt = re.sub(r"^[ \t]*extern\s+bool\s+ksu_input_hook[^;]*;\s*\n", "", txt, flags=re.MULTILINE)
-                  if "ksu_handle_input_handle_event" not in ksu_code:
-                      txt = re.sub(r"^[ \t]*extern\s+(?:void|int)\s+ksu_handle_input_handle_event\s*\([^;]*\)\s*;\s*\n", "", txt, flags=re.MULTILINE | re.DOTALL)
-                      txt = re.sub(r"^[ \t]*if\s*\(\s*(?:un)?likely\s*\(\s*ksu_input_hook\s*\)\s*\)\s*\{?\s*ksu_handle_input_handle_event\s*\([^;]*\)\s*;\s*\}?\s*\n", "", txt, flags=re.MULTILINE | re.DOTALL)
-                      txt = re.sub(r"^[ \t]*ksu_handle_input_handle_event\s*\([^;]*\)\s*;\s*\n", "", txt, flags=re.MULTILINE | re.DOTALL)
-                  else:
-                      txt = re.sub(r"if\s*\(\s*(?:un)?likely\s*\(\s*ksu_input_hook\s*\)\s*\)\s*\{?\s*(ksu_handle_input_handle_event\s*\([^;]*\)\s*;)\s*\}?", r"\1", txt, flags=re.DOTALL)
-                  input_c.write_text(txt, encoding="utf-8")
+              txt = re.sub(r"^[ \t]*extern\s+bool\s+ksu_input_hook[^;]*;\s*\n", "", txt, flags=re.MULTILINE)
+              txt = re.sub(
+                  r"if\s*\(\s*(?:un)?likely\s*\(\s*ksu_input_hook\s*\)\s*\)\s*\{?\s*(ksu_handle_input_handle_event\s*\([^;]*\)\s*;)\s*\}?",
+                  r"\1",
+                  txt,
+                  flags=re.DOTALL,
+              )
+              txt = re.sub(r"^.*ksu_input_hook.*\n", "", txt, flags=re.MULTILINE)
+              if "ksu_handle_input_handle_event(" not in txt:
+                  m = re.search(
+                      r"(^[ \t]*(?:static\s+)?void\s+input_handle_event\s*\(\s*struct\s+input_dev\s*\*\s*\w+\s*,\s*unsigned\s+int\s+(\w+)\s*,\s*unsigned\s+int\s+(\w+)\s*,\s*int\s+(\w+)\s*\)\s*\{)",
+                      txt,
+                      flags=re.MULTILINE | re.DOTALL,
+                  )
+                  if not m:
+                      raise SystemExit("Could not find input_handle_event in drivers/input/input.c")
+                  t_var, c_var, v_var = m.group(2), m.group(3), m.group(4)
+                  proto = get_proto("ksu_handle_input_handle_event", "int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *value)")
+                  decl = f"#ifdef CONFIG_KSU_SUSFS\nextern {proto};\n#endif\n\n"
+                  hook = f"\n#ifdef CONFIG_KSU_SUSFS\n\tksu_handle_input_handle_event(&{t_var}, &{c_var}, &{v_var});\n#endif\n"
+                  txt = txt[:m.start()] + decl + m.group(1) + hook + txt[m.end():]
+              assert "ksu_handle_input_handle_event(" in txt
+              input_c.write_text(txt, encoding="utf-8")
+              print("Patched ksu_handle_input_handle_event in drivers/input/input.c")
 
+          # 2) fs/read_write.c -> ksu_handle_sys_read
           rw_c = root / "fs/read_write.c"
           if rw_c.is_file():
               src = rw_c.read_text(encoding="utf-8", errors="ignore")
@@ -276,6 +293,7 @@ jobs:
               rw_c.write_text(src, encoding="utf-8")
               print("Patched ksu_handle_sys_read in fs/read_write.c")
 
+          # 3) kernel/sys.c -> ksu_handle_setresuid
           sys_c = root / "kernel/sys.c"
           if sys_c.is_file():
               src = sys_c.read_text(encoding="utf-8", errors="ignore")
@@ -291,6 +309,7 @@ jobs:
                   sys_c.write_text(src[:m.start()] + decl + m.group(1) + hook + src[m.end():], encoding="utf-8")
                   print("Patched ksu_handle_setresuid in kernel/sys.c")
 
+          # 4) fs/exec.c -> ksu_handle_execveat
           exec_c = root / "fs/exec.c"
           if exec_c.is_file():
               src = exec_c.read_text(encoding="utf-8", errors="ignore")
@@ -323,6 +342,7 @@ jobs:
               exec_c.write_text(src, encoding="utf-8")
               print("Patched ksu_handle_execveat in fs/exec.c")
 
+          # 5) fs/open.c -> ksu_handle_faccessat
           open_c = root / "fs/open.c"
           if open_c.is_file() and "ksu_handle_faccessat" in ksu_code:
               src = open_c.read_text(encoding="utf-8", errors="ignore")
@@ -335,6 +355,7 @@ jobs:
                       open_c.write_text(src[:m.start()] + decl + m.group(1) + hook + src[m.end():], encoding="utf-8")
                       print("Patched ksu_handle_faccessat in fs/open.c")
 
+          # 6) fs/stat.c -> ksu_handle_stat & ksu_handle_vfs_fstat
           stat_c = root / "fs/stat.c"
           if stat_c.is_file():
               src = stat_c.read_text(encoding="utf-8", errors="ignore")
@@ -385,6 +406,7 @@ jobs:
                   print("Patched ksu_handle_vfs_fstat in fs/stat.c")
               stat_c.write_text(src, encoding="utf-8")
 
+          # 7) fs/devpts/inode.c -> ksu_handle_devpts
           devpts_c = root / "fs/devpts/inode.c"
           if devpts_c.is_file() and "ksu_handle_devpts" in ksu_code:
               src = devpts_c.read_text(encoding="utf-8", errors="ignore")
@@ -398,6 +420,7 @@ jobs:
                       devpts_c.write_text(src[:m.start()] + decl + m.group(1) + hook + src[m.end():], encoding="utf-8")
                       print("Patched ksu_handle_devpts in fs/devpts/inode.c")
 
+          # 8) kernel/reboot.c -> ksu_handle_sys_reboot
           reboot_c = root / "kernel/reboot.c"
           if reboot_c.is_file() and "ksu_handle_sys_reboot" in ksu_code:
               src = reboot_c.read_text(encoding="utf-8", errors="ignore")
@@ -412,6 +435,7 @@ jobs:
                       print("Patched ksu_handle_sys_reboot in kernel/reboot.c")
               reboot_c.write_text(src, encoding="utf-8")
 
+          # 9) Pre-flight check against BakaSU inline_hook_check.mk
           ihc = root / "KernelSU/kernel/tools/inline_hook_check.mk"
           if ihc.is_file():
               ihc_txt = ihc.read_text(encoding="utf-8", errors="ignore")
