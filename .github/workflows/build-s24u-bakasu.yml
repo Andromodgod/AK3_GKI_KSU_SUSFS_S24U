@@ -48,6 +48,33 @@ jobs:
           git clone --depth=50 -b kernel_e3q \
             https://github.com/WhySooooFurious/android_kernel_samsung_sm8650.git kernel_src
 
+      - name: Clean legacy KernelSU-Next and stale NoMount
+        run: |
+          set -ex
+          cd kernel_src
+
+          rm -rf KernelSU KernelSU-Next drivers/kernelsu fs/nomount
+
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          OLD_NM_COMMITS=$(git log -n 40 --grep="nomount" -i --format="%H" || true)
+          if [ -n "$OLD_NM_COMMITS" ]; then
+            git revert --no-commit $OLD_NM_COMMITS || {
+              git revert --abort 2>/dev/null || true
+              git reset --hard HEAD
+            }
+          fi
+          sed -i '/fs\/nomount\/Kconfig/d' fs/Kconfig || true
+          sed -i '/nomount\//d' fs/Makefile || true
+
+      - name: Integrate Bouteillepleine/NoMount-Suite
+        uses: ./ak3_fork/.github/actions/add-nomount
+        env:
+          COMMON: ${{ github.workspace }}/kernel_src
+          GKI_DEFCONFIG: ${{ github.workspace }}/kernel_src/arch/arm64/configs/oem/e3q_defconfig
+        with:
+          ref: ${{ github.event.inputs.nomount_ref }}
+
       - name: Integrate BakaSU, UAPI/Kbuild fixes, SUSFS hooks, and stealth/power tweaks
         run: |
           set -ex
@@ -62,23 +89,7 @@ jobs:
 
           cd kernel_src
 
-          # 1. Remove KernelSU-Next and dangling fs/nomount symlink
-          rm -rf KernelSU KernelSU-Next drivers/kernelsu fs/nomount
-
-          # Revert any prior NoMount commit in kernel_e3q so NoMount-Suite applies cleanly
-          git config user.name "github-actions"
-          git config user.email "actions@github.com"
-          OLD_NM_COMMITS=$(git log -n 40 --grep="nomount" -i --format="%H" || true)
-          if [ -n "$OLD_NM_COMMITS" ]; then
-            git revert --no-commit $OLD_NM_COMMITS || {
-              git revert --abort 2>/dev/null || true
-              git reset --hard HEAD
-            }
-          fi
-          sed -i '/fs\/nomount\/Kconfig/d' fs/Kconfig || true
-          sed -i '/nomount\//d' fs/Makefile || true
-
-          # 2. Clone BakaSU (full history for accurate KSU_VERSION commit count)
+          # 1. Clone BakaSU (full history for accurate KSU_VERSION commit count)
           REF="${{ github.event.inputs.bakasu_ref }}"
           git clone "$BAKASU_REPO.git" KernelSU
           git -C KernelSU checkout "$REF"
@@ -96,7 +107,7 @@ jobs:
           grep -q 'kernelsu/' drivers/Makefile || \
             echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
 
-          # 3. Materialize BakaSU UAPI headers for preinit runner
+          # 2. Materialize BakaSU UAPI headers for preinit runner
           UAPI_SRC=""
           for candidate in \
             "$PWD/KernelSU/uapi" \
@@ -122,7 +133,7 @@ jobs:
             done
           fi
 
-          # 4. Patch Kbuild, static_export_check.mk, SUSFS inline hooks, stealth config.gz, and wakelock blocker
+          # 3. Patch Kbuild, static_export_check.mk, SUSFS inline hooks, stealth config.gz, and wakelock blocker
           python3 - "$PWD" "$KSU_VER" <<'PYEOF'
           import glob, pathlib, re, sys
 
@@ -208,11 +219,25 @@ jobs:
                       sfile.write_text(stxt_new, encoding="utf-8")
                       print(f"Disabled default SUSFS log in {sfile}")
 
-          # Collect BakaSU symbols to check optional hooks
-          ksu_code = "\n".join(
-              pathlib.Path(p).read_text(encoding="utf-8", errors="ignore")
-              for p in glob.glob(str(root / "KernelSU/kernel/**/*.[ch]"), recursive=True)
-          )
+          # Collect BakaSU symbols and LTO-safe prototypes (excluding #define lines)
+          ksu_chunks = []
+          for p in glob.glob(str(root / "KernelSU/kernel/**/*.[ch]"), recursive=True):
+              raw = pathlib.Path(p).read_text(encoding="utf-8", errors="ignore")
+              non_macro = "\n".join(ln for ln in raw.splitlines() if not ln.lstrip().startswith("#"))
+              ksu_chunks.append(non_macro)
+          ksu_code = "\n".join(ksu_chunks)
+
+          def get_proto(fn_name, default_proto):
+              m = re.search(
+                  rf"^[ \t]*(?:extern\s+)?((?:void|int|long|bool)\s+(?:__[a-zA-Z0-9_]+\s+)*{fn_name}\s*\([^)]*\))\s*(?:\{{|;)",
+                  ksu_code,
+                  flags=re.MULTILINE | re.DOTALL,
+              )
+              if m:
+                  proto = re.sub(r"\s+", " ", m.group(1)).strip()
+                  proto = re.sub(r"\s+__[a-zA-Z0-9_]+\s+", " ", proto)
+                  return proto
+              return default_proto
 
           # Clean legacy ksu_input_hook in drivers/input/input.c
           input_c = root / "drivers/input/input.c"
@@ -227,7 +252,7 @@ jobs:
                   )
                   if "ksu_handle_input_handle_event" not in ksu_code:
                       txt = re.sub(
-                          r"^[ \t]*extern\s+int\s+ksu_handle_input_handle_event\s*\([^;]*\)\s*;\s*\n",
+                          r"^[ \t]*extern\s+(?:void|int)\s+ksu_handle_input_handle_event\s*\([^;]*\)\s*;\s*\n",
                           "",
                           txt,
                           flags=re.MULTILINE | re.DOTALL,
@@ -265,7 +290,7 @@ jobs:
                   flags=re.MULTILINE,
               )
               src = re.sub(
-                  r"^[ \t]*extern\s+int\s+ksu_handle_vfs_read\s*\([^;]*\)\s*;\s*\n",
+                  r"^[ \t]*extern\s+(?:void|int)\s+ksu_handle_vfs_read\s*\([^;]*\)\s*;\s*\n",
                   "",
                   src,
                   flags=re.MULTILINE | re.DOTALL,
@@ -297,7 +322,8 @@ jobs:
                       )
                   if not m:
                       raise SystemExit("Could not find ksys_read in fs/read_write.c")
-                  decl = "#ifdef CONFIG_KSU_SUSFS\nextern int ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr);\n#endif\n\n"
+                  proto = get_proto("ksu_handle_sys_read", "int ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr)")
+                  decl = f"#ifdef CONFIG_KSU_SUSFS\nextern {proto};\n#endif\n\n"
                   hook = "#ifdef CONFIG_KSU_SUSFS\n\tksu_handle_sys_read(fd, &buf, &count);\n#endif\n"
                   src = src[:m.start()] + decl + m.group(1) + hook + src[m.end():]
               assert "ksu_vfs_read_hook" not in src, "ksu_vfs_read_hook still present in fs/read_write.c"
@@ -315,7 +341,8 @@ jobs:
                       m = re.search(r"(^[ \t]*(?:static\s+)?long\s+__sys_setresuid\s*\([^)]*\)\s*\{)", src, flags=re.MULTILINE)
                   if not m:
                       raise SystemExit("Could not find __sys_setresuid in kernel/sys.c")
-                  decl = "#ifdef CONFIG_KSU_SUSFS\nextern int ksu_handle_setresuid(uid_t ruid, uid_t euid, uid_t suid);\n#endif\n\n"
+                  proto = get_proto("ksu_handle_setresuid", "int ksu_handle_setresuid(uid_t ruid, uid_t euid, uid_t suid)")
+                  decl = f"#ifdef CONFIG_KSU_SUSFS\nextern {proto};\n#endif\n\n"
                   hook = "#ifdef CONFIG_KSU_SUSFS\n\tksu_handle_setresuid(ruid, euid, suid);\n#endif\n\n"
                   sys_c.write_text(src[:m.start()] + decl + m.group(1) + hook + src[m.end():], encoding="utf-8")
                   print("Patched ksu_handle_setresuid in kernel/sys.c")
@@ -341,15 +368,12 @@ jobs:
                   "ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);",
                   src,
               )
+              proto = get_proto("ksu_handle_execveat", "int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags)")
               if "ksu_handle_execveat(" not in src:
                   fn_m = re.search(r"(^[ \t]*(?:static\s+)?int\s+do_execveat_common\s*\([^)]*\)\s*\{)", src, flags=re.MULTILINE)
                   if not fn_m:
                       raise SystemExit("Could not find do_execveat_common in fs/exec.c")
-                  decl = (
-                      "#ifdef CONFIG_KSU_SUSFS\n"
-                      "extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags);\n"
-                      "#endif\n\n"
-                  )
+                  decl = f"#ifdef CONFIG_KSU_SUSFS\nextern {proto};\n#endif\n\n"
                   err_m = re.search(
                       r"(^[ \t]*(?:static\s+)?int\s+do_execveat_common\s*\([^)]*\)\s*\{[^}]*?if\s*\(IS_ERR\(filename\)\)\s*return\s+PTR_ERR\(filename\);\n)",
                       src,
@@ -363,31 +387,29 @@ jobs:
               elif "ksu_handle_execveat" not in src.split("do_execveat_common")[0]:
                   fn_m = re.search(r"(^[ \t]*(?:static\s+)?int\s+do_execveat_common\s*\([^)]*\)\s*\{)", src, flags=re.MULTILINE)
                   if fn_m:
-                      decl = (
-                          "#ifdef CONFIG_KSU_SUSFS\n"
-                          "extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags);\n"
-                          "#endif\n\n"
-                      )
+                      decl = f"#ifdef CONFIG_KSU_SUSFS\nextern {proto};\n#endif\n\n"
                       src = src[:fn_m.start()] + decl + src[fn_m.start():]
               assert "ksu_execveat_hook" not in src, "ksu_execveat_hook still present in fs/exec.c"
               assert "ksu_handle_execveat(" in src, "ksu_handle_execveat missing from fs/exec.c"
               exec_c.write_text(src, encoding="utf-8")
               print("Patched direct ksu_handle_execveat in fs/exec.c")
 
-          # 4) SUSFS inline hooks in fs/open.c, fs/stat.c, fs/devpts/inode.c
+          # 4) fs/open.c -> ksu_handle_faccessat
           open_c = root / "fs/open.c"
           if open_c.is_file() and "ksu_handle_faccessat" in ksu_code:
               src = open_c.read_text(encoding="utf-8", errors="ignore")
               if "ksu_handle_faccessat(" not in src:
                   m = re.search(r"(^[ \t]*(?:static\s+)?long\s+do_faccessat\s*\([^)]*\)\s*\{[^}]*?\n\n)", src, flags=re.MULTILINE | re.DOTALL)
                   if m:
-                      decl = "#ifdef CONFIG_KSU_SUSFS\nextern int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *flags);\n#endif\n\n"
+                      proto = get_proto("ksu_handle_faccessat", "int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *flags)")
+                      decl = f"#ifdef CONFIG_KSU_SUSFS\nextern {proto};\n#endif\n\n"
                       hook = "#ifdef CONFIG_KSU_SUSFS\n\tksu_handle_faccessat(&dfd, &filename, &mode, &flags);\n#endif\n\n"
                       open_c.write_text(src[:m.start()] + decl + m.group(1) + hook + src[m.end():], encoding="utf-8")
                       print("Patched ksu_handle_faccessat in fs/open.c")
 
+          # 5) fs/stat.c -> ksu_handle_stat in vfs_fstatat AND ksu_handle_vfs_fstat in vfs_fstat
           stat_c = root / "fs/stat.c"
-          if stat_c.is_file() and "ksu_handle_stat" in ksu_code:
+          if stat_c.is_file():
               src = stat_c.read_text(encoding="utf-8", errors="ignore")
               src = re.sub(
                   r"^[ \t]*extern\s+bool\s+ksu_stat_hook[^;]*;\s*\n",
@@ -402,15 +424,37 @@ jobs:
                   flags=re.DOTALL,
               )
               src = re.sub(r"^.*ksu_stat_hook.*\n", "", src, flags=re.MULTILINE)
-              if "ksu_handle_stat(" not in src:
+              if "ksu_handle_stat" in ksu_code and "ksu_handle_stat(" not in src:
                   m = re.search(r"(^[ \t]*(?:static\s+)?int\s+vfs_fstatat\s*\([^)]*\)\s*\{[^}]*?\n\n)", src, flags=re.MULTILINE | re.DOTALL)
                   if m:
-                      decl = "#ifdef CONFIG_KSU_SUSFS\nextern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);\n#endif\n\n"
+                      proto = get_proto("ksu_handle_stat", "int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags)")
+                      decl = f"#ifdef CONFIG_KSU_SUSFS\nextern {proto};\n#endif\n\n"
                       hook = "#ifdef CONFIG_KSU_SUSFS\n\tksu_handle_stat(&dfd, &filename, &flags);\n#endif\n\n"
                       src = src[:m.start()] + decl + m.group(1) + hook + src[m.end():]
+                      print("Patched ksu_handle_stat in fs/stat.c")
+              if "ksu_handle_vfs_fstat" in ksu_code and "ksu_handle_vfs_fstat(" not in src:
+                  m = re.search(
+                      r"(^[ \t]*(?:static\s+)?int\s+vfs_fstat\s*\(\s*unsigned\s+int\s+(\w+)\s*,\s*struct\s+kstat\s*\*\s*(\w+)\s*\)\s*\{[^}]*?fdput\s*\(\s*\w+\s*\)\s*;\s*\n)",
+                      src,
+                      flags=re.MULTILINE | re.DOTALL,
+                  )
+                  if not m:
+                      m = re.search(
+                          r"(^[ \t]*(?:static\s+)?int\s+vfs_fstat\s*\(\s*unsigned\s+int\s+(\w+)\s*,\s*struct\s+kstat\s*\*\s*(\w+)\s*\)\s*\{[^}]*?)(?=[ \t]*return\s+error\s*;)",
+                          src,
+                          flags=re.MULTILINE | re.DOTALL,
+                      )
+                  if not m:
+                      raise SystemExit("Could not find vfs_fstat in fs/stat.c")
+                  fd_var, stat_var = m.group(2), m.group(3)
+                  proto = get_proto("ksu_handle_vfs_fstat", "void ksu_handle_vfs_fstat(int fd, struct kstat *statbuf)")
+                  decl = f"#ifdef CONFIG_KSU_SUSFS\nextern {proto};\n#endif\n\n"
+                  hook = f"#ifdef CONFIG_KSU_SUSFS\n\tksu_handle_vfs_fstat({fd_var}, {stat_var});\n#endif\n"
+                  src = src[:m.start()] + decl + m.group(1) + hook + src[m.end():]
+                  print("Patched ksu_handle_vfs_fstat in fs/stat.c")
               stat_c.write_text(src, encoding="utf-8")
-              print("Verified ksu_handle_stat in fs/stat.c")
 
+          # 6) fs/devpts/inode.c -> ksu_handle_devpts
           devpts_c = root / "fs/devpts/inode.c"
           if devpts_c.is_file() and "ksu_handle_devpts" in ksu_code:
               src = devpts_c.read_text(encoding="utf-8", errors="ignore")
@@ -418,18 +462,49 @@ jobs:
                   m = re.search(r"(^[ \t]*(?:static\s+)?void\s*\*\s*devpts_get_priv\s*\(\s*struct\s+dentry\s*\*\s*(\w+)\s*\)\s*\{)", src, flags=re.MULTILINE)
                   if m:
                       arg_name = m.group(2)
-                      decl = "#ifdef CONFIG_KSU_SUSFS\nextern int ksu_handle_devpts(struct inode *);\n#endif\n\n"
+                      proto = get_proto("ksu_handle_devpts", "int ksu_handle_devpts(struct inode *)")
+                      decl = f"#ifdef CONFIG_KSU_SUSFS\nextern {proto};\n#endif\n\n"
                       hook = f"\n#ifdef CONFIG_KSU_SUSFS\n\tksu_handle_devpts({arg_name}->d_inode);\n#endif\n"
                       devpts_c.write_text(src[:m.start()] + decl + m.group(1) + hook + src[m.end():], encoding="utf-8")
                       print("Patched ksu_handle_devpts in fs/devpts/inode.c")
 
-          # 5) Print BakaSU inline_hook_check.mk rules for log verification
+          # 7) kernel/reboot.c -> ksu_handle_sys_reboot (if used by BakaSU)
+          reboot_c = root / "kernel/reboot.c"
+          if reboot_c.is_file() and "ksu_handle_sys_reboot" in ksu_code:
+              src = reboot_c.read_text(encoding="utf-8", errors="ignore")
+              src = re.sub(r"^.*ksu_reboot_hook.*\n", "", src, flags=re.MULTILINE)
+              if "ksu_handle_sys_reboot(" not in src:
+                  m = re.search(
+                      r"(^[ \t]*SYSCALL_DEFINE4\s*\(\s*reboot\s*,[^)]*\)\s*\{[^}]*?int\s+ret\s*=\s*0\s*;\s*\n)",
+                      src,
+                      flags=re.MULTILINE | re.DOTALL,
+                  )
+                  if m:
+                      proto = get_proto("ksu_handle_sys_reboot", "int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg)")
+                      decl = f"#ifdef CONFIG_KSU_SUSFS\nextern {proto};\n#endif\n\n"
+                      hook = "#ifdef CONFIG_KSU_SUSFS\n\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n#endif\n"
+                      src = src[:m.start()] + decl + m.group(1) + hook + src[m.end():]
+                      print("Patched ksu_handle_sys_reboot in kernel/reboot.c")
+              reboot_c.write_text(src, encoding="utf-8")
+
+          # 8) Pre-flight verify all ksu_handle_* hooks required by BakaSU inline_hook_check.mk
           ihc = root / "KernelSU/kernel/tools/inline_hook_check.mk"
           if ihc.is_file():
+              ihc_txt = ihc.read_text(encoding="utf-8", errors="ignore")
               print("=== BakaSU inline_hook_check.mk ===")
-              print(ihc.read_text(encoding="utf-8", errors="ignore"))
+              print(ihc_txt)
+              required_hooks = set(re.findall(r"\b(ksu_handle_[a-zA-Z0-9_]+)\b", ihc_txt))
+              patched_corpus = ""
+              for rel in ["kernel/sys.c", "kernel/reboot.c", "fs/exec.c", "fs/open.c", "fs/read_write.c", "fs/stat.c", "fs/devpts/inode.c", "drivers/input/input.c"]:
+                  p = root / rel
+                  if p.is_file():
+                      patched_corpus += p.read_text(encoding="utf-8", errors="ignore") + "\n"
+              missing = sorted(h for h in required_hooks if f"{h}(" not in patched_corpus)
+              if missing:
+                  raise SystemExit(f"Missing required BakaSU hooks in kernel tree: {missing}")
+              print(f"Verified all required BakaSU hooks present: {sorted(required_hooks)}")
 
-          # 6) Boeffla wakelock blocker (placed after unsigned int cec; declaration)
+          # 9) Boeffla wakelock blocker (placed after unsigned int cec; declaration)
           wakeup_c = root / "drivers/base/power/wakeup.c"
           if wakeup_c.is_file():
               wtxt = wakeup_c.read_text(encoding="utf-8", errors="ignore")
@@ -457,7 +532,7 @@ jobs:
                   wakeup_c.write_text(wtxt + boeffla_sysfs, encoding="utf-8")
                   print("Injected boeffla_wakelock_blocker in drivers/base/power/wakeup.c")
 
-          # 7) /proc/config.gz stealth filter (POSIX ERE compatible with GNU sed -E)
+          # 10) /proc/config.gz stealth filter (POSIX ERE compatible with GNU sed -E)
           k_mk = root / "kernel/Makefile"
           if k_mk.is_file():
               mtxt = k_mk.read_text(encoding="utf-8", errors="ignore")
@@ -479,14 +554,6 @@ jobs:
                       k_mk.write_text(mtxt_new, encoding="utf-8")
                       print("Patched cmd_ikconfig stealth filter in kernel/Makefile")
           PYEOF
-
-      - name: Integrate Bouteillepleine/NoMount-Suite
-        uses: ./ak3_fork/.github/actions/add-nomount
-        env:
-          COMMON: ${{ github.workspace }}/kernel_src
-          GKI_DEFCONFIG: ${{ github.workspace }}/kernel_src/arch/arm64/configs/oem/e3q_defconfig
-        with:
-          ref: ${{ github.event.inputs.nomount_ref }}
 
       - name: Configure S24 Ultra (oem/e3q_defconfig) and enforce all features
         working-directory: kernel_src
@@ -563,6 +630,7 @@ jobs:
 
           # Match PixelOS A17 running kernel string (6.1.177-gbffc5f4c) for vendor .ko compatibility
           if [ "${{ github.event.inputs.match_rom_vermagic }}" = "true" ]; then
+            rm -f localversion*
             ./scripts/config --file out/.config \
               -d CONFIG_LOCALVERSION_AUTO \
               --set-str CONFIG_LOCALVERSION "-gbffc5f4c"
@@ -579,10 +647,14 @@ jobs:
             fi
           fi
 
+          make O=out include/generated/utsrelease.h
+          UTS_REL=$(grep UTS_RELEASE out/include/generated/utsrelease.h | cut -d'"' -f2 || echo "unknown")
+
           {
             echo "### S24 Ultra (`e3q`) BakaSU + NoMount-Suite Feature Verification"
             echo "| Kconfig Symbol | Resolved Value |"
             echo "| :--- | :--- |"
+            echo "| \`UTS_RELEASE\` | \`${UTS_REL}\` |"
             for sym in CONFIG_KSU CONFIG_KALLSYMS_ALL CONFIG_KSU_SUSFS CONFIG_NOMOUNT CONFIG_BBG CONFIG_LSM \
                        CONFIG_TCP_CONG_BBR CONFIG_DEFAULT_TCP_CONG CONFIG_TCP_PLB \
                        CONFIG_WIREGUARD CONFIG_IP_SET CONFIG_NTSYNC CONFIG_LOCALVERSION; do
@@ -602,6 +674,7 @@ jobs:
 
       - name: Package AnyKernel3.zip
         run: |
+          test -s kernel_src/out/arch/arm64/boot/Image
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ak3_pack
           rm -rf ak3_pack/.git
           sed -i 's/^do\.devicecheck=.*/do.devicecheck=0/g' ak3_pack/anykernel.sh
