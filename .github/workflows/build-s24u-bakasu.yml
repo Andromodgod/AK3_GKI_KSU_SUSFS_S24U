@@ -305,7 +305,7 @@ jobs:
               input_c.write_text(txt, encoding="utf-8")
               print("Patched ksu_handle_input_handle_event in drivers/input/input.c")
 
-          # 2) fs/read_write.c -> ksu_handle_sys_read (align 1-arg susfs4ksu call with BakaSU's prototype)
+          # 2) fs/read_write.c -> ksu_handle_sys_read
           rw_c = root / "fs/read_write.c"
           if rw_c.is_file():
               src = rw_c.read_text(encoding="utf-8", errors="ignore")
@@ -413,27 +413,35 @@ jobs:
                   open_c.write_text(src, encoding="utf-8")
                   print("Patched ksu_handle_faccessat in fs/open.c")
 
-          # 6) fs/stat.c -> ksu_handle_stat & ksu_handle_vfs_fstat
+          # 6) fs/stat.c -> ensure ksu_handle_stat is declared at file scope before its call site, and preserve susfs4ksu's ksu_handle_vfs_fstat
           stat_c = root / "fs/stat.c"
           if stat_c.is_file():
               src = stat_c.read_text(encoding="utf-8", errors="ignore")
               src = re.sub(r"^[ \t]*extern\s+bool\s+ksu_stat_hook[^;]*;\s*\n", "", src, flags=re.MULTILINE)
               src = strip_extern(src, "ksu_handle_stat")
-              src = strip_extern(src, "ksu_handle_vfs_fstat")
               src = re.sub(r"if\s*\(\s*(?:un)?likely\s*\(\s*ksu_stat_hook\s*\)\s*\)\s*\{?\s*(ksu_handle_stat\s*\([^;]+\)\s*;)\s*\}?", r"\1", src, flags=re.DOTALL)
               src = re.sub(r"^.*ksu_stat_hook.*\n", "", src, flags=re.MULTILINE)
               if "ksu_handle_stat" in ksu_code:
-                  m = re.search(r"(^[ \t]*(?:static\s+)?int\s+vfs_fstatat\s*\([^)]*\)\s*\{[^}]*?\n\n)", src, flags=re.MULTILINE | re.DOTALL)
-                  if m:
-                      proto = get_proto("ksu_handle_stat", "int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags)")
-                      decl = f"#ifdef CONFIG_KSU_SUSFS\nextern {proto};\n#endif\n\n"
-                      if "ksu_handle_stat(" not in src:
-                          hook = "#ifdef CONFIG_KSU_SUSFS\n\tksu_handle_stat(&dfd, &filename, &flags);\n#endif\n\n"
-                          src = src[:m.start()] + decl + m.group(1) + hook + src[m.end():]
-                      else:
-                          src = src[:m.start()] + decl + src[m.start():]
-                      print("Patched ksu_handle_stat in fs/stat.c")
-              if "ksu_handle_vfs_fstat" in ksu_code:
+                  proto = get_proto("ksu_handle_stat", "int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags)")
+                  decl = f"#ifdef CONFIG_KSU_SUSFS\nextern {proto};\n#endif\n\n"
+                  fn_m = re.search(
+                      r"^[ \t]*(?:static\s+)?int\s+vfs_fstatat\s*\([^)]*\)\s*\{",
+                      src,
+                      flags=re.MULTILINE | re.DOTALL,
+                  )
+                  if "ksu_handle_stat(" not in src:
+                      if not fn_m:
+                          raise SystemExit("Could not find vfs_fstatat in fs/stat.c")
+                      hook = f"\n#ifdef CONFIG_KSU_SUSFS\n\tksu_handle_stat(&dfd, &filename, &flags);\n#endif\n"
+                      src = src[:fn_m.start()] + decl + src[fn_m.start():fn_m.end()] + hook + src[fn_m.end():]
+                  elif fn_m:
+                      src = src[:fn_m.start()] + decl + src[fn_m.start():]
+                  else:
+                      call_m = re.search(r"^[ \t]*ksu_handle_stat\s*\(", src, flags=re.MULTILINE)
+                      if call_m:
+                          src = src[:call_m.start()] + decl + src[call_m.start():]
+                  print("Patched ksu_handle_stat in fs/stat.c")
+              if "ksu_handle_vfs_fstat" in ksu_code and "ksu_handle_vfs_fstat(" not in src:
                   sig = re.search(
                       r"^[ \t]*(?:static\s+)?int\s+vfs_fstat\s*\(\s*(?:unsigned\s+)?int\s+(\w+)\s*,\s*struct\s+kstat\s*\*\s*(\w+)\s*\)\s*\{",
                       src,
@@ -442,33 +450,31 @@ jobs:
                   if not sig:
                       raise SystemExit("Could not find vfs_fstat signature in fs/stat.c")
                   fd_var, stat_var = sig.group(1), sig.group(2)
-                  proto = get_proto("ksu_handle_vfs_fstat", "void ksu_handle_vfs_fstat(int fd, struct kstat *statbuf)")
+                  proto = get_proto("ksu_handle_vfs_fstat", "void ksu_handle_vfs_fstat(int fd, loff_t *kstat_size_ptr)")
                   decl = f"#ifdef CONFIG_KSU_SUSFS\nextern {proto};\n#endif\n\n"
-                  if "ksu_handle_vfs_fstat(" not in src:
-                      brace_start = sig.end() - 1
-                      depth = 0
-                      end_idx = None
-                      for idx in range(brace_start, len(src)):
-                          ch = src[idx]
-                          if ch == "{":
-                              depth += 1
-                          elif ch == "}":
-                              depth -= 1
-                              if depth == 0:
-                                  end_idx = idx
-                                  break
-                      if end_idx is None:
-                          raise SystemExit("Could not find end of vfs_fstat in fs/stat.c")
-                      body = src[sig.end():end_idx]
-                      returns = list(re.finditer(r"^[ \t]*return\s+[^;]+;\s*$", body, flags=re.MULTILINE))
-                      if not returns:
-                          raise SystemExit("Could not find return statement in vfs_fstat")
-                      last_ret = returns[-1]
-                      hook = f"#ifdef CONFIG_KSU_SUSFS\n\tksu_handle_vfs_fstat({fd_var}, {stat_var});\n#endif\n"
-                      new_body = body[:last_ret.start()] + hook + body[last_ret.start():]
-                      src = src[:sig.start()] + decl + src[sig.start():sig.end()] + new_body + src[end_idx:]
-                  else:
-                      src = src[:sig.start()] + decl + src[sig.start():]
+                  brace_start = sig.end() - 1
+                  depth = 0
+                  end_idx = None
+                  for idx in range(brace_start, len(src)):
+                      ch = src[idx]
+                      if ch == "{":
+                          depth += 1
+                      elif ch == "}":
+                          depth -= 1
+                          if depth == 0:
+                              end_idx = idx
+                              break
+                  if end_idx is None:
+                      raise SystemExit("Could not find end of vfs_fstat in fs/stat.c")
+                  body = src[sig.end():end_idx]
+                  returns = list(re.finditer(r"^[ \t]*return\s+[^;]+;\s*$", body, flags=re.MULTILINE))
+                  if not returns:
+                      raise SystemExit("Could not find return statement in vfs_fstat")
+                  last_ret = returns[-1]
+                  arg2 = f"&{stat_var}->size" if "loff_t" in proto else stat_var
+                  hook = f"#ifdef CONFIG_KSU_SUSFS\n\tksu_handle_vfs_fstat({fd_var}, {arg2});\n#endif\n"
+                  new_body = body[:last_ret.start()] + hook + body[last_ret.start():]
+                  src = src[:sig.start()] + decl + src[sig.start():sig.end()] + new_body + src[end_idx:]
                   print("Patched ksu_handle_vfs_fstat in fs/stat.c")
               stat_c.write_text(src, encoding="utf-8")
 
