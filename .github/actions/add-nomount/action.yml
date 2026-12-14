@@ -1,0 +1,112 @@
+name: add nomount
+description: add and configure nomount-suite
+
+inputs:
+  ref:
+    description: 'NoMount-Suite release tag (e.g. v1.3.220), a branch, or "latest" for the newest release'
+    required: false
+    default: latest
+
+runs:
+  using: composite
+  steps:
+    - name: apply nomount-suite kernel integration
+      shell: bash
+      env:
+        NM_REF: ${{ inputs.ref }}
+      run: |
+        set -euo pipefail
+        KERNEL_DIR="${COMMON:-$PWD}"
+        DEFCONFIG="${GKI_DEFCONFIG:-$KERNEL_DIR/arch/arm64/configs/gki_defconfig}"
+        WORK_DIR="${RUNNER_TEMP:-/tmp}/nomount-suite"
+        REPO=https://github.com/Bouteillepleine/NoMount-Suite
+
+        if [ "$NM_REF" = latest ]; then
+          NM_REF=$(curl -fsSIL -o /dev/null -w '%{url_effective}' "$REPO/releases/latest")
+          NM_REF=${NM_REF##*/}
+          case "$NM_REF" in
+            v[0-9]*) ;;
+            *) echo "::error::Could not resolve the latest NoMount-Suite release"; exit 1 ;;
+          esac
+        fi
+
+        rm -rf "$WORK_DIR"
+        git -c advice.detachedHead=false clone -q --depth=1 --branch "$NM_REF" "$REPO.git" "$WORK_DIR"
+        echo "NoMount-Suite $NM_REF ($(git -C "$WORK_DIR" rev-parse --short HEAD))"
+
+        PATCH_DIR="$WORK_DIR/hookless/patches"
+        SRC_DIR="$WORK_DIR/hookless/src"
+
+        [ -f "$PATCH_DIR/nomount_kernel_integration.patch" ] || {
+          echo "::error::Missing $PATCH_DIR/nomount_kernel_integration.patch"
+          exit 1
+        }
+        [ -f "$SRC_DIR/nomount.c" ] && [ -f "$SRC_DIR/nomount.h" ] || {
+          echo "::error::Missing nomount.c or nomount.h in $SRC_DIR"
+          exit 1
+        }
+
+        cd "$KERNEL_DIR"
+
+        if ! patch --dry-run --fuzz=0 -p1 < "$PATCH_DIR/nomount_kernel_integration.patch" >/dev/null 2>&1; then
+          OUT=$(patch --dry-run --fuzz=1 -p1 < "$PATCH_DIR/nomount_kernel_integration.patch") || {
+            echo "$OUT"
+            echo "::error::nomount_kernel_integration.patch does not apply"
+            exit 1
+          }
+          echo "$OUT" | awk '/^(patching|checking) file /{f=$3} /with fuzz/ && f != "fs/proc/task_mmu.c" {bad=1} END{exit bad}' || {
+            echo "$OUT"
+            echo "::error::nomount_kernel_integration.patch needs fuzz outside task_mmu.c"
+            exit 1
+          }
+        fi
+        patch --fuzz=1 -p1 < "$PATCH_DIR/nomount_kernel_integration.patch"
+
+        awk '
+          /^show_map_vma\(/ {in_fn = 1}
+          in_fn && /^}/ {in_fn = 0}
+          in_fn {l[++n] = $0}
+          END {
+            for (k = 1; k <= n; k++)
+              if (l[k] ~ /vfs_map_meta_override\(inode, &dev, &ino\)/) {
+                ok = l[k-3] ~ /^#ifdef CONFIG_NOMOUNT$/ && l[k-4] ~ /ino = inode->i_ino;/ \
+                     && l[k+1] ~ /^#endif/ && l[k+2] ~ /pgoff = /
+                exit !ok
+              }
+            exit 1
+          }' fs/proc/task_mmu.c || {
+          echo "::error::vfs_map_meta_override() did not land between ino and pgoff in show_map_vma()"
+          exit 1
+        }
+
+        if ls "$PATCH_DIR"/nomount_fionread_*.patch >/dev/null 2>&1; then
+          SIZE_HOOKS=
+          for v in do_vfs_ioctl file_ioctl; do
+            p="$PATCH_DIR/nomount_fionread_$v.patch"
+            [ -f "$p" ] || continue
+            if patch --dry-run --fuzz=0 -p1 < "$p" >/dev/null 2>&1; then
+              patch --fuzz=0 -p1 < "$p"
+              SIZE_HOOKS=$v
+              break
+            fi
+          done
+          [ -n "$SIZE_HOOKS" ] || {
+            echo "::error::No nomount_fionread_*.patch applies to this tree"
+            exit 1
+          }
+          echo "Size hooks: nomount_fionread_$SIZE_HOOKS.patch"
+        else
+          echo "::warning::$NM_REF ships no size-hook patch; build from a newer release"
+        fi
+
+        cp -f "$SRC_DIR/nomount.c" "$SRC_DIR/nomount.h" fs/
+
+        if [ -f "$DEFCONFIG" ]; then
+          if [ -x "$KERNEL_DIR/scripts/config" ]; then
+            "$KERNEL_DIR/scripts/config" --file "$DEFCONFIG" --enable CONFIG_NOMOUNT
+          else
+            grep -q "^CONFIG_NOMOUNT=y" "$DEFCONFIG" || echo "CONFIG_NOMOUNT=y" >> "$DEFCONFIG"
+          fi
+        fi
+
+        rm -rf "$WORK_DIR"
