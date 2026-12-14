@@ -270,6 +270,7 @@ jobs:
           if input_c.is_file():
               txt = input_c.read_text(encoding="utf-8", errors="ignore")
               txt = re.sub(r"^[ \t]*extern\s+bool\s+ksu_input_hook[^;]*;\s*\n", "", txt, flags=re.MULTILINE)
+              txt = re.sub(r"^[ \t]*extern\s+(?:void|int)\s+ksu_handle_input_handle_event\s*\([^;]*\)\s*;\s*\n", "", txt, flags=re.MULTILINE | re.DOTALL)
               txt = re.sub(
                   r"if\s*\(\s*(?:un)?likely\s*\(\s*ksu_input_hook\s*\)\s*\)\s*\{?\s*(ksu_handle_input_handle_event\s*\([^;]*\)\s*;)\s*\}?",
                   r"\1",
@@ -277,19 +278,21 @@ jobs:
                   flags=re.DOTALL,
               )
               txt = re.sub(r"^.*ksu_input_hook.*\n", "", txt, flags=re.MULTILINE)
+              fn_m = re.search(
+                  r"(^[ \t]*(?:static\s+)?void\s+input_handle_event\s*\(\s*struct\s+input_dev\s*\*\s*\w+\s*,\s*unsigned\s+int\s+(\w+)\s*,\s*unsigned\s+int\s+(\w+)\s*,\s*int\s+(\w+)\s*\)\s*\{)",
+                  txt,
+                  flags=re.MULTILINE | re.DOTALL,
+              )
+              if not fn_m:
+                  raise SystemExit("Could not find input_handle_event in drivers/input/input.c")
+              t_var, c_var, v_var = fn_m.group(2), fn_m.group(3), fn_m.group(4)
+              proto = get_proto("ksu_handle_input_handle_event", "int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *value)")
+              decl = f"#ifdef CONFIG_KSU_SUSFS\nextern {proto};\n#endif\n\n"
               if "ksu_handle_input_handle_event(" not in txt:
-                  m = re.search(
-                      r"(^[ \t]*(?:static\s+)?void\s+input_handle_event\s*\(\s*struct\s+input_dev\s*\*\s*\w+\s*,\s*unsigned\s+int\s+(\w+)\s*,\s*unsigned\s+int\s+(\w+)\s*,\s*int\s+(\w+)\s*\)\s*\{)",
-                      txt,
-                      flags=re.MULTILINE | re.DOTALL,
-                  )
-                  if not m:
-                      raise SystemExit("Could not find input_handle_event in drivers/input/input.c")
-                  t_var, c_var, v_var = m.group(2), m.group(3), m.group(4)
-                  proto = get_proto("ksu_handle_input_handle_event", "int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *value)")
-                  decl = f"#ifdef CONFIG_KSU_SUSFS\nextern {proto};\n#endif\n\n"
                   hook = f"\n#ifdef CONFIG_KSU_SUSFS\n\tksu_handle_input_handle_event(&{t_var}, &{c_var}, &{v_var});\n#endif\n"
-                  txt = txt[:m.start()] + decl + m.group(1) + hook + txt[m.end():]
+                  txt = txt[:fn_m.start()] + decl + fn_m.group(1) + hook + txt[fn_m.end():]
+              else:
+                  txt = txt[:fn_m.start()] + decl + txt[fn_m.start():]
               assert "ksu_handle_input_handle_event(" in txt
               input_c.write_text(txt, encoding="utf-8")
               print("Patched ksu_handle_input_handle_event in drivers/input/input.c")
@@ -300,19 +303,22 @@ jobs:
               src = rw_c.read_text(encoding="utf-8", errors="ignore")
               src = re.sub(r"^[ \t]*extern\s+bool\s+ksu_vfs_read_hook[^;]*;\s*\n", "", src, flags=re.MULTILINE)
               src = re.sub(r"^[ \t]*extern\s+(?:void|int)\s+ksu_handle_vfs_read\s*\([^;]*\)\s*;\s*\n", "", src, flags=re.MULTILINE | re.DOTALL)
+              src = re.sub(r"^[ \t]*extern\s+(?:void|int)\s+ksu_handle_sys_read\s*\([^;]*\)\s*;\s*\n", "", src, flags=re.MULTILINE | re.DOTALL)
               src = re.sub(r"^[ \t]*if\s*\(\s*(?:un)?likely\s*\(\s*ksu_vfs_read_hook\s*\)\s*\)\s*\{?\s*ksu_handle_vfs_read\s*\([^;]*\)\s*;\s*\}?\s*\n", "", src, flags=re.MULTILINE | re.DOTALL)
               src = re.sub(r"^.*ksu_vfs_read_hook.*\n", "", src, flags=re.MULTILINE)
               src = re.sub(r"^[ \t]*ksu_handle_vfs_read\s*\([^;]*\)\s*;\s*\n", "", src, flags=re.MULTILINE | re.DOTALL)
+              m = re.search(r"(^[ \t]*(?:static\s+)?ssize_t\s+ksys_read\s*\([^)]*\)\s*\{[^}]*?ssize_t\s+ret\s*=\s*-EBADF;\s*\n)", src, flags=re.MULTILINE | re.DOTALL)
+              if not m:
+                  m = re.search(r"(^[ \t]*(?:static\s+)?ssize_t\s+ksys_read\s*\([^)]*\)\s*\{[^}]*?\n\n)", src, flags=re.MULTILINE | re.DOTALL)
+              if not m:
+                  raise SystemExit("Could not find ksys_read in fs/read_write.c")
+              proto = get_proto("ksu_handle_sys_read", "int ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr)")
+              decl = f"#ifdef CONFIG_KSU_SUSFS\nextern {proto};\n#endif\n\n"
               if "ksu_handle_sys_read(" not in src:
-                  m = re.search(r"(^[ \t]*(?:static\s+)?ssize_t\s+ksys_read\s*\([^)]*\)\s*\{[^}]*?ssize_t\s+ret\s*=\s*-EBADF;\s*\n)", src, flags=re.MULTILINE | re.DOTALL)
-                  if not m:
-                      m = re.search(r"(^[ \t]*(?:static\s+)?ssize_t\s+ksys_read\s*\([^)]*\)\s*\{[^}]*?\n\n)", src, flags=re.MULTILINE | re.DOTALL)
-                  if not m:
-                      raise SystemExit("Could not find ksys_read in fs/read_write.c")
-                  proto = get_proto("ksu_handle_sys_read", "int ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr)")
-                  decl = f"#ifdef CONFIG_KSU_SUSFS\nextern {proto};\n#endif\n\n"
                   hook = "#ifdef CONFIG_KSU_SUSFS\n\tksu_handle_sys_read(fd, &buf, &count);\n#endif\n"
                   src = src[:m.start()] + decl + m.group(1) + hook + src[m.end():]
+              else:
+                  src = src[:m.start()] + decl + src[m.start():]
               assert "ksu_handle_sys_read(" in src
               rw_c.write_text(src, encoding="utf-8")
               print("Patched ksu_handle_sys_read in fs/read_write.c")
@@ -321,47 +327,55 @@ jobs:
           sys_c = root / "kernel/sys.c"
           if sys_c.is_file():
               src = sys_c.read_text(encoding="utf-8", errors="ignore")
+              src = re.sub(r"^[ \t]*extern\s+(?:void|int|long)\s+ksu_handle_setresuid\s*\([^;]*\)\s*;\s*\n", "", src, flags=re.MULTILINE | re.DOTALL)
+              m = re.search(r"(^[ \t]*(?:static\s+)?long\s+__sys_setresuid\s*\([^)]*\)\s*\{[^}]*?\n\n)", src, flags=re.MULTILINE | re.DOTALL)
+              if not m:
+                  m = re.search(r"(^[ \t]*(?:static\s+)?long\s+__sys_setresuid\s*\([^)]*\)\s*\{)", src, flags=re.MULTILINE)
+              if not m:
+                  raise SystemExit("Could not find __sys_setresuid in kernel/sys.c")
+              proto = get_proto("ksu_handle_setresuid", "int ksu_handle_setresuid(uid_t ruid, uid_t euid, uid_t suid)")
+              decl = f"#ifdef CONFIG_KSU_SUSFS\nextern {proto};\n#endif\n\n"
               if "ksu_handle_setresuid(" not in src:
-                  m = re.search(r"(^[ \t]*(?:static\s+)?long\s+__sys_setresuid\s*\([^)]*\)\s*\{[^}]*?\n\n)", src, flags=re.MULTILINE | re.DOTALL)
-                  if not m:
-                      m = re.search(r"(^[ \t]*(?:static\s+)?long\s+__sys_setresuid\s*\([^)]*\)\s*\{)", src, flags=re.MULTILINE)
-                  if not m:
-                      raise SystemExit("Could not find __sys_setresuid in kernel/sys.c")
-                  proto = get_proto("ksu_handle_setresuid", "int ksu_handle_setresuid(uid_t ruid, uid_t euid, uid_t suid)")
-                  decl = f"#ifdef CONFIG_KSU_SUSFS\nextern {proto};\n#endif\n\n"
                   hook = "#ifdef CONFIG_KSU_SUSFS\n\tksu_handle_setresuid(ruid, euid, suid);\n#endif\n\n"
-                  sys_c.write_text(src[:m.start()] + decl + m.group(1) + hook + src[m.end():], encoding="utf-8")
-                  print("Patched ksu_handle_setresuid in kernel/sys.c")
+                  src = src[:m.start()] + decl + m.group(1) + hook + src[m.end():]
+              else:
+                  src = src[:m.start()] + decl + src[m.start():]
+              sys_c.write_text(src, encoding="utf-8")
+              print("Patched ksu_handle_setresuid in kernel/sys.c")
 
-          # 4) fs/exec.c -> ksu_handle_execveat
+          # 4) fs/exec.c -> strip all old externs first, collapse hook branch, insert single clean extern
           exec_c = root / "fs/exec.c"
           if exec_c.is_file():
               src = exec_c.read_text(encoding="utf-8", errors="ignore")
               src = re.sub(r"^[ \t]*extern\s+bool\s+ksu_execveat_hook[^;]*;\s*\n", "", src, flags=re.MULTILINE)
+              src = re.sub(r"^[ \t]*extern\s+(?:void|int|long)\s+ksu_handle_execveat(?:_sucompat)?\s*\([^;]*\)\s*;\s*\n", "", src, flags=re.MULTILINE | re.DOTALL)
               src = re.sub(
                   r"if\s*\(\s*(?:un)?likely\s*\(\s*ksu_execveat_hook\s*\)\s*\)\s*\{?\s*ksu_handle_execveat\s*\([^;]+\)\s*;\s*\}?\s*(?:else\s*\{?\s*ksu_handle_execveat_sucompat\s*\([^;]+\)\s*;\s*\}?)?",
                   "ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);",
                   src,
                   flags=re.DOTALL,
               )
-              src = re.sub(r"ksu_handle_execveat_sucompat\s*\([^;]+\)\s*;", "ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);", src)
+              src = re.sub(
+                  r"^[ \t]*ksu_handle_execveat_sucompat\s*\([^;]+\)\s*;",
+                  "\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);",
+                  src,
+                  flags=re.MULTILINE,
+              )
               proto = get_proto("ksu_handle_execveat", "int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags)")
+              fn_m = re.search(r"(^[ \t]*(?:static\s+)?int\s+do_execveat_common\s*\([^)]*\)\s*\{)", src, flags=re.MULTILINE)
+              if not fn_m:
+                  raise SystemExit("Could not find do_execveat_common in fs/exec.c")
+              decl = f"#ifdef CONFIG_KSU_SUSFS\nextern {proto};\n#endif\n\n"
               if "ksu_handle_execveat(" not in src:
-                  fn_m = re.search(r"(^[ \t]*(?:static\s+)?int\s+do_execveat_common\s*\([^)]*\)\s*\{)", src, flags=re.MULTILINE)
-                  if not fn_m:
-                      raise SystemExit("Could not find do_execveat_common in fs/exec.c")
-                  decl = f"#ifdef CONFIG_KSU_SUSFS\nextern {proto};\n#endif\n\n"
                   err_m = re.search(r"(^[ \t]*(?:static\s+)?int\s+do_execveat_common\s*\([^)]*\)\s*\{[^}]*?if\s*\(IS_ERR\(filename\)\)\s*return\s+PTR_ERR\(filename\);\n)", src, flags=re.MULTILINE | re.DOTALL)
                   hook = "\n#ifdef CONFIG_KSU_SUSFS\n\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n#endif\n"
                   if err_m:
                       src = src[:err_m.start()] + decl + err_m.group(1) + hook + src[err_m.end():]
                   else:
                       src = src[:fn_m.start()] + decl + fn_m.group(1) + hook + src[fn_m.end():]
-              elif "ksu_handle_execveat" not in src.split("do_execveat_common")[0]:
-                  fn_m = re.search(r"(^[ \t]*(?:static\s+)?int\s+do_execveat_common\s*\([^)]*\)\s*\{)", src, flags=re.MULTILINE)
-                  if fn_m:
-                      decl = f"#ifdef CONFIG_KSU_SUSFS\nextern {proto};\n#endif\n\n"
-                      src = src[:fn_m.start()] + decl + src[fn_m.start():]
+              else:
+                  src = src[:fn_m.start()] + decl + src[fn_m.start():]
+              assert "extern int ksu_handle_execveat(&" not in src
               assert "ksu_handle_execveat(" in src
               exec_c.write_text(src, encoding="utf-8")
               print("Patched ksu_handle_execveat in fs/exec.c")
@@ -370,31 +384,39 @@ jobs:
           open_c = root / "fs/open.c"
           if open_c.is_file() and "ksu_handle_faccessat" in ksu_code:
               src = open_c.read_text(encoding="utf-8", errors="ignore")
-              if "ksu_handle_faccessat(" not in src:
-                  m = re.search(r"(^[ \t]*(?:static\s+)?long\s+do_faccessat\s*\([^)]*\)\s*\{[^}]*?\n\n)", src, flags=re.MULTILINE | re.DOTALL)
-                  if m:
-                      proto = get_proto("ksu_handle_faccessat", "int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *flags)")
-                      decl = f"#ifdef CONFIG_KSU_SUSFS\nextern {proto};\n#endif\n\n"
+              src = re.sub(r"^[ \t]*extern\s+(?:void|int|long)\s+ksu_handle_faccessat\s*\([^;]*\)\s*;\s*\n", "", src, flags=re.MULTILINE | re.DOTALL)
+              m = re.search(r"(^[ \t]*(?:static\s+)?long\s+do_faccessat\s*\([^)]*\)\s*\{[^}]*?\n\n)", src, flags=re.MULTILINE | re.DOTALL)
+              if m:
+                  proto = get_proto("ksu_handle_faccessat", "int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *flags)")
+                  decl = f"#ifdef CONFIG_KSU_SUSFS\nextern {proto};\n#endif\n\n"
+                  if "ksu_handle_faccessat(" not in src:
                       hook = "#ifdef CONFIG_KSU_SUSFS\n\tksu_handle_faccessat(&dfd, &filename, &mode, &flags);\n#endif\n\n"
-                      open_c.write_text(src[:m.start()] + decl + m.group(1) + hook + src[m.end():], encoding="utf-8")
-                      print("Patched ksu_handle_faccessat in fs/open.c")
+                      src = src[:m.start()] + decl + m.group(1) + hook + src[m.end():]
+                  else:
+                      src = src[:m.start()] + decl + src[m.start():]
+                  open_c.write_text(src, encoding="utf-8")
+                  print("Patched ksu_handle_faccessat in fs/open.c")
 
           # 6) fs/stat.c -> ksu_handle_stat & ksu_handle_vfs_fstat
           stat_c = root / "fs/stat.c"
           if stat_c.is_file():
               src = stat_c.read_text(encoding="utf-8", errors="ignore")
               src = re.sub(r"^[ \t]*extern\s+bool\s+ksu_stat_hook[^;]*;\s*\n", "", src, flags=re.MULTILINE)
+              src = re.sub(r"^[ \t]*extern\s+(?:void|int|long)\s+ksu_handle_(?:vfs_)?f?stat\s*\([^;]*\)\s*;\s*\n", "", src, flags=re.MULTILINE | re.DOTALL)
               src = re.sub(r"if\s*\(\s*(?:un)?likely\s*\(\s*ksu_stat_hook\s*\)\s*\)\s*\{?\s*(ksu_handle_stat\s*\([^;]+\)\s*;)\s*\}?", r"\1", src, flags=re.DOTALL)
               src = re.sub(r"^.*ksu_stat_hook.*\n", "", src, flags=re.MULTILINE)
-              if "ksu_handle_stat" in ksu_code and "ksu_handle_stat(" not in src:
+              if "ksu_handle_stat" in ksu_code:
                   m = re.search(r"(^[ \t]*(?:static\s+)?int\s+vfs_fstatat\s*\([^)]*\)\s*\{[^}]*?\n\n)", src, flags=re.MULTILINE | re.DOTALL)
                   if m:
                       proto = get_proto("ksu_handle_stat", "int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags)")
                       decl = f"#ifdef CONFIG_KSU_SUSFS\nextern {proto};\n#endif\n\n"
-                      hook = "#ifdef CONFIG_KSU_SUSFS\n\tksu_handle_stat(&dfd, &filename, &flags);\n#endif\n\n"
-                      src = src[:m.start()] + decl + m.group(1) + hook + src[m.end():]
+                      if "ksu_handle_stat(" not in src:
+                          hook = "#ifdef CONFIG_KSU_SUSFS\n\tksu_handle_stat(&dfd, &filename, &flags);\n#endif\n\n"
+                          src = src[:m.start()] + decl + m.group(1) + hook + src[m.end():]
+                      else:
+                          src = src[:m.start()] + decl + src[m.start():]
                       print("Patched ksu_handle_stat in fs/stat.c")
-              if "ksu_handle_vfs_fstat" in ksu_code and "ksu_handle_vfs_fstat(" not in src:
+              if "ksu_handle_vfs_fstat" in ksu_code:
                   sig = re.search(
                       r"^[ \t]*(?:static\s+)?int\s+vfs_fstat\s*\(\s*(?:unsigned\s+)?int\s+(\w+)\s*,\s*struct\s+kstat\s*\*\s*(\w+)\s*\)\s*\{",
                       src,
@@ -403,30 +425,33 @@ jobs:
                   if not sig:
                       raise SystemExit("Could not find vfs_fstat signature in fs/stat.c")
                   fd_var, stat_var = sig.group(1), sig.group(2)
-                  brace_start = sig.end() - 1
-                  depth = 0
-                  end_idx = None
-                  for idx in range(brace_start, len(src)):
-                      ch = src[idx]
-                      if ch == "{":
-                          depth += 1
-                      elif ch == "}":
-                          depth -= 1
-                          if depth == 0:
-                              end_idx = idx
-                              break
-                  if end_idx is None:
-                      raise SystemExit("Could not find end of vfs_fstat in fs/stat.c")
-                  body = src[sig.end():end_idx]
-                  returns = list(re.finditer(r"^[ \t]*return\s+[^;]+;\s*$", body, flags=re.MULTILINE))
-                  if not returns:
-                      raise SystemExit("Could not find return statement in vfs_fstat")
-                  last_ret = returns[-1]
                   proto = get_proto("ksu_handle_vfs_fstat", "void ksu_handle_vfs_fstat(int fd, struct kstat *statbuf)")
                   decl = f"#ifdef CONFIG_KSU_SUSFS\nextern {proto};\n#endif\n\n"
-                  hook = f"#ifdef CONFIG_KSU_SUSFS\n\tksu_handle_vfs_fstat({fd_var}, {stat_var});\n#endif\n"
-                  new_body = body[:last_ret.start()] + hook + body[last_ret.start():]
-                  src = src[:sig.start()] + decl + src[sig.start():sig.end()] + new_body + src[end_idx:]
+                  if "ksu_handle_vfs_fstat(" not in src:
+                      brace_start = sig.end() - 1
+                      depth = 0
+                      end_idx = None
+                      for idx in range(brace_start, len(src)):
+                          ch = src[idx]
+                          if ch == "{":
+                              depth += 1
+                          elif ch == "}":
+                              depth -= 1
+                              if depth == 0:
+                                  end_idx = idx
+                                  break
+                      if end_idx is None:
+                          raise SystemExit("Could not find end of vfs_fstat in fs/stat.c")
+                      body = src[sig.end():end_idx]
+                      returns = list(re.finditer(r"^[ \t]*return\s+[^;]+;\s*$", body, flags=re.MULTILINE))
+                      if not returns:
+                          raise SystemExit("Could not find return statement in vfs_fstat")
+                      last_ret = returns[-1]
+                      hook = f"#ifdef CONFIG_KSU_SUSFS\n\tksu_handle_vfs_fstat({fd_var}, {stat_var});\n#endif\n"
+                      new_body = body[:last_ret.start()] + hook + body[last_ret.start():]
+                      src = src[:sig.start()] + decl + src[sig.start():sig.end()] + new_body + src[end_idx:]
+                  else:
+                      src = src[:sig.start()] + decl + src[sig.start():]
                   print("Patched ksu_handle_vfs_fstat in fs/stat.c")
               stat_c.write_text(src, encoding="utf-8")
 
@@ -434,30 +459,37 @@ jobs:
           devpts_c = root / "fs/devpts/inode.c"
           if devpts_c.is_file() and "ksu_handle_devpts" in ksu_code:
               src = devpts_c.read_text(encoding="utf-8", errors="ignore")
-              if "ksu_handle_devpts(" not in src:
-                  m = re.search(r"(^[ \t]*(?:static\s+)?void\s*\*\s*devpts_get_priv\s*\(\s*struct\s+dentry\s*\*\s*(\w+)\s*\)\s*\{)", src, flags=re.MULTILINE)
-                  if m:
-                      arg_name = m.group(2)
-                      proto = get_proto("ksu_handle_devpts", "int ksu_handle_devpts(struct inode *)")
-                      decl = f"#ifdef CONFIG_KSU_SUSFS\nextern {proto};\n#endif\n\n"
+              src = re.sub(r"^[ \t]*extern\s+(?:void|int|long)\s+ksu_handle_devpts\s*\([^;]*\)\s*;\s*\n", "", src, flags=re.MULTILINE | re.DOTALL)
+              m = re.search(r"(^[ \t]*(?:static\s+)?void\s*\*\s*devpts_get_priv\s*\(\s*struct\s+dentry\s*\*\s*(\w+)\s*\)\s*\{)", src, flags=re.MULTILINE)
+              if m:
+                  arg_name = m.group(2)
+                  proto = get_proto("ksu_handle_devpts", "int ksu_handle_devpts(struct inode *)")
+                  decl = f"#ifdef CONFIG_KSU_SUSFS\nextern {proto};\n#endif\n\n"
+                  if "ksu_handle_devpts(" not in src:
                       hook = f"\n#ifdef CONFIG_KSU_SUSFS\n\tksu_handle_devpts({arg_name}->d_inode);\n#endif\n"
-                      devpts_c.write_text(src[:m.start()] + decl + m.group(1) + hook + src[m.end():], encoding="utf-8")
-                      print("Patched ksu_handle_devpts in fs/devpts/inode.c")
+                      src = src[:m.start()] + decl + m.group(1) + hook + src[m.end():]
+                  else:
+                      src = src[:m.start()] + decl + src[m.start():]
+                  devpts_c.write_text(src, encoding="utf-8")
+                  print("Patched ksu_handle_devpts in fs/devpts/inode.c")
 
           # 8) kernel/reboot.c -> ksu_handle_sys_reboot
           reboot_c = root / "kernel/reboot.c"
           if reboot_c.is_file() and "ksu_handle_sys_reboot" in ksu_code:
               src = reboot_c.read_text(encoding="utf-8", errors="ignore")
               src = re.sub(r"^.*ksu_reboot_hook.*\n", "", src, flags=re.MULTILINE)
-              if "ksu_handle_sys_reboot(" not in src:
-                  m = re.search(r"(^[ \t]*SYSCALL_DEFINE4\s*\(\s*reboot\s*,[^)]*\)\s*\{[^}]*?int\s+ret\s*=\s*0\s*;\s*\n)", src, flags=re.MULTILINE | re.DOTALL)
-                  if m:
-                      proto = get_proto("ksu_handle_sys_reboot", "int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg)")
-                      decl = f"#ifdef CONFIG_KSU_SUSFS\nextern {proto};\n#endif\n\n"
+              src = re.sub(r"^[ \t]*extern\s+(?:void|int|long)\s+ksu_handle_sys_reboot\s*\([^;]*\)\s*;\s*\n", "", src, flags=re.MULTILINE | re.DOTALL)
+              m = re.search(r"(^[ \t]*SYSCALL_DEFINE4\s*\(\s*reboot\s*,[^)]*\)\s*\{[^}]*?int\s+ret\s*=\s*0\s*;\s*\n)", src, flags=re.MULTILINE | re.DOTALL)
+              if m:
+                  proto = get_proto("ksu_handle_sys_reboot", "int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg)")
+                  decl = f"#ifdef CONFIG_KSU_SUSFS\nextern {proto};\n#endif\n\n"
+                  if "ksu_handle_sys_reboot(" not in src:
                       hook = "#ifdef CONFIG_KSU_SUSFS\n\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n#endif\n"
                       src = src[:m.start()] + decl + m.group(1) + hook + src[m.end():]
-                      print("Patched ksu_handle_sys_reboot in kernel/reboot.c")
-              reboot_c.write_text(src, encoding="utf-8")
+                  else:
+                      src = src[:m.start()] + decl + src[m.start():]
+                  reboot_c.write_text(src, encoding="utf-8")
+                  print("Patched ksu_handle_sys_reboot in kernel/reboot.c")
 
           # 9) Pre-flight check against BakaSU inline_hook_check.mk
           ihc = root / "KernelSU/kernel/tools/inline_hook_check.mk"
