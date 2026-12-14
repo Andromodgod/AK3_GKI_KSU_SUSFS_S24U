@@ -214,20 +214,98 @@ jobs:
               for p in glob.glob(str(root / "KernelSU/kernel/**/*.[ch]"), recursive=True)
           )
 
-          # Strip any legacy hook variables rejected by BakaSU inline_hook_check.mk
-          for bad_path, bad_sym in [
-              ("fs/read_write.c", "ksu_vfs_read_hook"),
-              ("drivers/input/input.c", "ksu_input_hook"),
-          ]:
-              fp = root / bad_path
-              if fp.is_file():
-                  txt = fp.read_text(encoding="utf-8", errors="ignore")
-                  if bad_sym in txt:
-                      txt = re.sub(rf"^.*{bad_sym}.*\n", "", txt, flags=re.MULTILINE)
-                      fp.write_text(txt, encoding="utf-8")
-                      print(f"Stripped {bad_sym} from {fp}")
+          # Clean legacy ksu_input_hook in drivers/input/input.c
+          input_c = root / "drivers/input/input.c"
+          if input_c.is_file():
+              txt = input_c.read_text(encoding="utf-8", errors="ignore")
+              if "ksu_input_hook" in txt or "ksu_handle_input_handle_event" in txt:
+                  txt = re.sub(
+                      r"^[ \t]*extern\s+bool\s+ksu_input_hook[^;]*;\s*\n",
+                      "",
+                      txt,
+                      flags=re.MULTILINE,
+                  )
+                  if "ksu_handle_input_handle_event" not in ksu_code:
+                      txt = re.sub(
+                          r"^[ \t]*extern\s+int\s+ksu_handle_input_handle_event\s*\([^;]*\)\s*;\s*\n",
+                          "",
+                          txt,
+                          flags=re.MULTILINE | re.DOTALL,
+                      )
+                      txt = re.sub(
+                          r"^[ \t]*if\s*\(\s*(?:un)?likely\s*\(\s*ksu_input_hook\s*\)\s*\)\s*\{?\s*ksu_handle_input_handle_event\s*\([^;]*\)\s*;\s*\}?\s*\n",
+                          "",
+                          txt,
+                          flags=re.MULTILINE | re.DOTALL,
+                      )
+                      txt = re.sub(
+                          r"^[ \t]*ksu_handle_input_handle_event\s*\([^;]*\)\s*;\s*\n",
+                          "",
+                          txt,
+                          flags=re.MULTILINE | re.DOTALL,
+                      )
+                  else:
+                      txt = re.sub(
+                          r"if\s*\(\s*(?:un)?likely\s*\(\s*ksu_input_hook\s*\)\s*\)\s*\{?\s*(ksu_handle_input_handle_event\s*\([^;]*\)\s*;)\s*\}?",
+                          r"\1",
+                          txt,
+                          flags=re.DOTALL,
+                      )
+                  input_c.write_text(txt, encoding="utf-8")
+                  print("Cleaned ksu_input_hook in drivers/input/input.c")
 
-          # 1) kernel/sys.c -> direct ksu_handle_setresuid
+          # 1) fs/read_write.c -> remove KSU-Next vfs_read hook and wire ksu_handle_sys_read in ksys_read
+          rw_c = root / "fs/read_write.c"
+          if rw_c.is_file():
+              src = rw_c.read_text(encoding="utf-8", errors="ignore")
+              src = re.sub(
+                  r"^[ \t]*extern\s+bool\s+ksu_vfs_read_hook[^;]*;\s*\n",
+                  "",
+                  src,
+                  flags=re.MULTILINE,
+              )
+              src = re.sub(
+                  r"^[ \t]*extern\s+int\s+ksu_handle_vfs_read\s*\([^;]*\)\s*;\s*\n",
+                  "",
+                  src,
+                  flags=re.MULTILINE | re.DOTALL,
+              )
+              src = re.sub(
+                  r"^[ \t]*if\s*\(\s*(?:un)?likely\s*\(\s*ksu_vfs_read_hook\s*\)\s*\)\s*\{?\s*ksu_handle_vfs_read\s*\([^;]*\)\s*;\s*\}?\s*\n",
+                  "",
+                  src,
+                  flags=re.MULTILINE | re.DOTALL,
+              )
+              src = re.sub(r"^.*ksu_vfs_read_hook.*\n", "", src, flags=re.MULTILINE)
+              src = re.sub(
+                  r"^[ \t]*ksu_handle_vfs_read\s*\([^;]*\)\s*;\s*\n",
+                  "",
+                  src,
+                  flags=re.MULTILINE | re.DOTALL,
+              )
+              if "ksu_handle_sys_read(" not in src:
+                  m = re.search(
+                      r"(^[ \t]*(?:static\s+)?ssize_t\s+ksys_read\s*\([^)]*\)\s*\{[^}]*?ssize_t\s+ret\s*=\s*-EBADF;\s*\n)",
+                      src,
+                      flags=re.MULTILINE | re.DOTALL,
+                  )
+                  if not m:
+                      m = re.search(
+                          r"(^[ \t]*(?:static\s+)?ssize_t\s+ksys_read\s*\([^)]*\)\s*\{[^}]*?\n\n)",
+                          src,
+                          flags=re.MULTILINE | re.DOTALL,
+                      )
+                  if not m:
+                      raise SystemExit("Could not find ksys_read in fs/read_write.c")
+                  decl = "#ifdef CONFIG_KSU_SUSFS\nextern int ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr);\n#endif\n\n"
+                  hook = "#ifdef CONFIG_KSU_SUSFS\n\tksu_handle_sys_read(fd, &buf, &count);\n#endif\n"
+                  src = src[:m.start()] + decl + m.group(1) + hook + src[m.end():]
+              assert "ksu_vfs_read_hook" not in src, "ksu_vfs_read_hook still present in fs/read_write.c"
+              assert "ksu_handle_sys_read(" in src, "ksu_handle_sys_read missing from fs/read_write.c"
+              rw_c.write_text(src, encoding="utf-8")
+              print("Patched ksu_handle_sys_read in fs/read_write.c")
+
+          # 2) kernel/sys.c -> direct ksu_handle_setresuid
           sys_c = root / "kernel/sys.c"
           if sys_c.is_file():
               src = sys_c.read_text(encoding="utf-8", errors="ignore")
@@ -242,7 +320,7 @@ jobs:
                   sys_c.write_text(src[:m.start()] + decl + m.group(1) + hook + src[m.end():], encoding="utf-8")
                   print("Patched ksu_handle_setresuid in kernel/sys.c")
 
-          # 2) fs/exec.c -> direct ksu_handle_execveat (safely collapse if/else ksu_execveat_hook)
+          # 3) fs/exec.c -> direct ksu_handle_execveat (safely collapse if/else ksu_execveat_hook)
           exec_c = root / "fs/exec.c"
           if exec_c.is_file():
               src = exec_c.read_text(encoding="utf-8", errors="ignore")
@@ -296,7 +374,7 @@ jobs:
               exec_c.write_text(src, encoding="utf-8")
               print("Patched direct ksu_handle_execveat in fs/exec.c")
 
-          # 3) Optional SUSFS inline hooks (anchored at line start so 'static' stays attached to signature)
+          # 4) SUSFS inline hooks in fs/open.c, fs/stat.c, fs/devpts/inode.c
           open_c = root / "fs/open.c"
           if open_c.is_file() and "ksu_handle_faccessat" in ksu_code:
               src = open_c.read_text(encoding="utf-8", errors="ignore")
@@ -311,13 +389,27 @@ jobs:
           stat_c = root / "fs/stat.c"
           if stat_c.is_file() and "ksu_handle_stat" in ksu_code:
               src = stat_c.read_text(encoding="utf-8", errors="ignore")
+              src = re.sub(
+                  r"^[ \t]*extern\s+bool\s+ksu_stat_hook[^;]*;\s*\n",
+                  "",
+                  src,
+                  flags=re.MULTILINE,
+              )
+              src = re.sub(
+                  r"if\s*\(\s*(?:un)?likely\s*\(\s*ksu_stat_hook\s*\)\s*\)\s*\{?\s*(ksu_handle_stat\s*\([^;]+\)\s*;)\s*\}?",
+                  r"\1",
+                  src,
+                  flags=re.DOTALL,
+              )
+              src = re.sub(r"^.*ksu_stat_hook.*\n", "", src, flags=re.MULTILINE)
               if "ksu_handle_stat(" not in src:
                   m = re.search(r"(^[ \t]*(?:static\s+)?int\s+vfs_fstatat\s*\([^)]*\)\s*\{[^}]*?\n\n)", src, flags=re.MULTILINE | re.DOTALL)
                   if m:
                       decl = "#ifdef CONFIG_KSU_SUSFS\nextern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);\n#endif\n\n"
                       hook = "#ifdef CONFIG_KSU_SUSFS\n\tksu_handle_stat(&dfd, &filename, &flags);\n#endif\n\n"
-                      stat_c.write_text(src[:m.start()] + decl + m.group(1) + hook + src[m.end():], encoding="utf-8")
-                      print("Patched ksu_handle_stat in fs/stat.c")
+                      src = src[:m.start()] + decl + m.group(1) + hook + src[m.end():]
+              stat_c.write_text(src, encoding="utf-8")
+              print("Verified ksu_handle_stat in fs/stat.c")
 
           devpts_c = root / "fs/devpts/inode.c"
           if devpts_c.is_file() and "ksu_handle_devpts" in ksu_code:
@@ -331,7 +423,13 @@ jobs:
                       devpts_c.write_text(src[:m.start()] + decl + m.group(1) + hook + src[m.end():], encoding="utf-8")
                       print("Patched ksu_handle_devpts in fs/devpts/inode.c")
 
-          # 4) Boeffla wakelock blocker (placed after unsigned int cec; declaration)
+          # 5) Print BakaSU inline_hook_check.mk rules for log verification
+          ihc = root / "KernelSU/kernel/tools/inline_hook_check.mk"
+          if ihc.is_file():
+              print("=== BakaSU inline_hook_check.mk ===")
+              print(ihc.read_text(encoding="utf-8", errors="ignore"))
+
+          # 6) Boeffla wakelock blocker (placed after unsigned int cec; declaration)
           wakeup_c = root / "drivers/base/power/wakeup.c"
           if wakeup_c.is_file():
               wtxt = wakeup_c.read_text(encoding="utf-8", errors="ignore")
@@ -359,7 +457,7 @@ jobs:
                   wakeup_c.write_text(wtxt + boeffla_sysfs, encoding="utf-8")
                   print("Injected boeffla_wakelock_blocker in drivers/base/power/wakeup.c")
 
-          # 5) /proc/config.gz stealth filter (POSIX ERE compatible with GNU sed -E)
+          # 7) /proc/config.gz stealth filter (POSIX ERE compatible with GNU sed -E)
           k_mk = root / "kernel/Makefile"
           if k_mk.is_file():
               mtxt = k_mk.read_text(encoding="utf-8", errors="ignore")
