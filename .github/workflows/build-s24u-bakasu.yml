@@ -87,6 +87,25 @@ jobs:
           grep -q 'kernelsu/' drivers/Makefile || \
             echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
 
+          # Add missing ksu_handle_setresuid SUSFS inline hook required by BakaSU
+          python3 - <<'EOF'
+          import re
+          with open("kernel/sys.c", "r") as f:
+              src = f.read()
+          if "ksu_handle_setresuid(" not in src:
+              m = re.search(r'(long\s+__sys_setresuid\s*\([^)]*\)\s*\{.*?\n\n)', src, flags=re.DOTALL)
+              if not m:
+                  m = re.search(r'(long\s+__sys_setresuid\s*\([^)]*\)\s*\{)', src)
+              if not m:
+                  raise SystemExit("Could not find __sys_setresuid in kernel/sys.c")
+              decl = "#ifdef CONFIG_KSU_SUSFS\nextern int ksu_handle_setresuid(uid_t ruid, uid_t euid, uid_t suid);\n#endif\n\n"
+              hook = "#ifdef CONFIG_KSU_SUSFS\n\tif (ksu_handle_setresuid(ruid, euid, suid))\n\t\treturn 0;\n#endif\n\n"
+              src = src[:m.start()] + decl + m.group(1) + hook + src[m.end():]
+              with open("kernel/sys.c", "w") as f:
+                  f.write(src)
+              print("Patched ksu_handle_setresuid into kernel/sys.c")
+          EOF
+
       - name: Integrate Bouteillepleine/NoMount-Suite
         uses: ./ak3_fork/.github/actions/add-nomount
         env:
