@@ -40,25 +40,45 @@ jobs:
             libelf-dev libssl-dev perl python3 rsync zip unzip cpio lz4 zstd patch
 
       - name: Download optimized Clang toolchain (Neutron Clang)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -e
           mkdir -p clang
-          NEUTRON_URL=$(curl -sL "https://api.github.com/repos/Neutron-Toolchains/clang-build-catalogue/releases/latest" \
+
+          NEUTRON_URL=$(curl -sL -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/Neutron-Toolchains/clang-build-catalogue/releases/latest" \
             | grep -oE 'https://[^"]+neutron-clang-[0-9]+\.tar\.zst' | head -n1 || true)
+
+          if [ -z "$NEUTRON_URL" ]; then
+            NEUTRON_TAG=$(curl -sIL -o /dev/null -w '%{url_effective}' \
+              "https://github.com/Neutron-Toolchains/clang-build-catalogue/releases/latest" \
+              | awk -F'/' '{print $NF}')
+            if [ -n "$NEUTRON_TAG" ] && [ "$NEUTRON_TAG" != "latest" ]; then
+              NEUTRON_URL="https://github.com/Neutron-Toolchains/clang-build-catalogue/releases/download/${NEUTRON_TAG}/neutron-clang-${NEUTRON_TAG}.tar.zst"
+            fi
+          fi
+
           if [ -n "$NEUTRON_URL" ] && curl -fL --retry 3 --retry-delay 5 "$NEUTRON_URL" -o clang.tar.zst; then
             echo "Downloaded Neutron Clang: $NEUTRON_URL"
             tar --use-compress-program=unzstd -xf clang.tar.zst -C clang
             rm -f clang.tar.zst
           fi
+
           if ! ./clang/bin/clang --version >/dev/null 2>&1; then
-            echo "Neutron Clang unavailable or incompatible, falling back to LineageOS AOSP clang-r522817 mirror"
+            echo "Neutron Clang unavailable, falling back to LineageOS AOSP clang-r522817 mirror"
             rm -rf clang/*
-            curl -fL --retry 3 --retry-delay 5 \
-              "https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r522817/archive/refs/heads/lineage-22.2.tar.gz" \
-              -o clang.tar.gz
-            tar -xzf clang.tar.gz --strip-components=1 -C clang
-            rm -f clang.tar.gz
+            for branch in lineage-23.0 lineage-22.1 lineage-22.0 lineage-21.0; do
+              if curl -fL --retry 2 --retry-delay 3 \
+                "https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r522817/archive/refs/heads/${branch}.tar.gz" \
+                -o clang.tar.gz; then
+                tar -xzf clang.tar.gz --strip-components=1 -C clang
+                rm -f clang.tar.gz
+                break
+              fi
+            done
           fi
+
           ./clang/bin/clang --version
 
       - name: Clone Exynoobs kernel_e3q source (lineage-24.0)
