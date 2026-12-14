@@ -235,7 +235,7 @@ jobs:
                   ksu_code,
                   flags=re.MULTILINE | re.DOTALL,
               )
-              if m:
+              if m and not any(ch in m.group(1) for ch in ";{}"):
                   proto = re.sub(r"\s+", " ", m.group(1)).strip()
                   proto = re.sub(r"\s+__[a-zA-Z0-9_]+\s+", " ", proto)
                   return proto
@@ -350,16 +350,38 @@ jobs:
                       src = src[:m.start()] + decl + m.group(1) + hook + src[m.end():]
                       print("Patched ksu_handle_stat in fs/stat.c")
               if "ksu_handle_vfs_fstat" in ksu_code and "ksu_handle_vfs_fstat(" not in src:
-                  m = re.search(r"(^[ \t]*(?:static\s+)?int\s+vfs_fstat\s*\(\s*unsigned\s+int\s+(\w+)\s*,\s*struct\s+kstat\s*\*\s*(\w+)\s*\)\s*\{[^}]*?fdput\s*\(\s*\w+\s*\)\s*;\s*\n)", src, flags=re.MULTILINE | re.DOTALL)
-                  if not m:
-                      m = re.search(r"(^[ \t]*(?:static\s+)?int\s+vfs_fstat\s*\(\s*unsigned\s+int\s+(\w+)\s*,\s*struct\s+kstat\s*\*\s*(\w+)\s*\)\s*\{[^}]*?)(?=[ \t]*return\s+error\s*;)", src, flags=re.MULTILINE | re.DOTALL)
-                  if not m:
-                      raise SystemExit("Could not find vfs_fstat in fs/stat.c")
-                  fd_var, stat_var = m.group(2), m.group(3)
+                  sig = re.search(
+                      r"^[ \t]*(?:static\s+)?int\s+vfs_fstat\s*\(\s*(?:unsigned\s+)?int\s+(\w+)\s*,\s*struct\s+kstat\s*\*\s*(\w+)\s*\)\s*\{",
+                      src,
+                      flags=re.MULTILINE,
+                  )
+                  if not sig:
+                      raise SystemExit("Could not find vfs_fstat signature in fs/stat.c")
+                  fd_var, stat_var = sig.group(1), sig.group(2)
+                  brace_start = sig.end() - 1
+                  depth = 0
+                  end_idx = None
+                  for idx in range(brace_start, len(src)):
+                      ch = src[idx]
+                      if ch == "{":
+                          depth += 1
+                      elif ch == "}":
+                          depth -= 1
+                          if depth == 0:
+                              end_idx = idx
+                              break
+                  if end_idx is None:
+                      raise SystemExit("Could not find end of vfs_fstat in fs/stat.c")
+                  body = src[sig.end():end_idx]
+                  returns = list(re.finditer(r"^[ \t]*return\s+[^;]+;\s*$", body, flags=re.MULTILINE))
+                  if not returns:
+                      raise SystemExit("Could not find return statement in vfs_fstat")
+                  last_ret = returns[-1]
                   proto = get_proto("ksu_handle_vfs_fstat", "void ksu_handle_vfs_fstat(int fd, struct kstat *statbuf)")
                   decl = f"#ifdef CONFIG_KSU_SUSFS\nextern {proto};\n#endif\n\n"
                   hook = f"#ifdef CONFIG_KSU_SUSFS\n\tksu_handle_vfs_fstat({fd_var}, {stat_var});\n#endif\n"
-                  src = src[:m.start()] + decl + m.group(1) + hook + src[m.end():]
+                  new_body = body[:last_ret.start()] + hook + body[last_ret.start():]
+                  src = src[:sig.start()] + decl + src[sig.start():sig.end()] + new_body + src[end_idx:]
                   print("Patched ksu_handle_vfs_fstat in fs/stat.c")
               stat_c.write_text(src, encoding="utf-8")
 
@@ -403,65 +425,6 @@ jobs:
               if missing:
                   raise SystemExit(f"Missing required BakaSU hooks in kernel tree: {missing}")
               print(f"Verified all required BakaSU hooks present: {sorted(required_hooks)}")
-          PYEOF
-
-      - name: Apply Boeffla wakelock blocker and config.gz stealth filter
-        run: |
-          set -ex
-          cd kernel_src
-
-          python3 - "$PWD" <<'PYEOF'
-          import pathlib, re, sys
-
-          root = pathlib.Path(sys.argv[1])
-
-          wakeup_c = root / "drivers/base/power/wakeup.c"
-          if wakeup_c.is_file():
-              wtxt = wakeup_c.read_text(encoding="utf-8", errors="ignore")
-              if "boeffla_wakelock_blocker" not in wtxt and "wakeup_source_activate(" in wtxt:
-                  wtxt = re.sub(
-                      r"(^[ \t]*static\s+void\s+wakeup_source_activate\s*\(\s*struct\s+wakeup_source\s*\*\s*ws\s*\)\s*\{[^}]*?\n\n)",
-                      r"#include <linux/init.h>\n#include <linux/miscdevice.h>\nstatic char list_wl[255] = {0};\nstatic bool wl_blocker_active = false;\n\1\tif (wl_blocker_active && ws && ws->name && ws->name[0] && strstr(list_wl, ws->name) != NULL) {\n\t\tws->active = false;\n\t\treturn;\n\t}\n\n",
-                      wtxt,
-                      count=1,
-                      flags=re.MULTILINE | re.DOTALL,
-                  )
-                  boeffla_sysfs = (
-                      "\nstatic ssize_t wakelock_blocker_show(struct device *dev, struct device_attribute *attr, char *buf)\n"
-                      "{\n\treturn sysfs_emit(buf, \"%s\\n\", list_wl);\n}\n\n"
-                      "static ssize_t wakelock_blocker_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)\n"
-                      "{\n\tsize_t len = min(count, sizeof(list_wl) - 1);\n\tmemcpy(list_wl, buf, len);\n\tlist_wl[len] = '\\0';\n\tstrim(list_wl);\n\twl_blocker_active = (strlen(list_wl) > 0);\n\treturn count;\n}\n\n"
-                      "static DEVICE_ATTR_RW(wakelock_blocker);\n"
-                      "static struct attribute *boeffla_wl_attrs[] = { &dev_attr_wakelock_blocker.attr, NULL };\n"
-                      "ATTRIBUTE_GROUPS(boeffla_wl);\n"
-                      "static struct miscdevice boeffla_wl_device = { .minor = MISC_DYNAMIC_MINOR, .name = \"boeffla_wakelock_blocker\", .groups = boeffla_wl_groups };\n\n"
-                      "static int __init boeffla_wl_init(void)\n"
-                      "{\n\treturn misc_register(&boeffla_wl_device);\n}\n"
-                      "late_initcall(boeffla_wl_init);\n"
-                  )
-                  wakeup_c.write_text(wtxt + boeffla_sysfs, encoding="utf-8")
-                  print("Injected boeffla_wakelock_blocker in drivers/base/power/wakeup.c")
-
-          k_mk = root / "kernel/Makefile"
-          if k_mk.is_file():
-              mtxt = k_mk.read_text(encoding="utf-8", errors="ignore")
-              if "cmd_ikconfig" in mtxt and "CONFIG_BBG" not in mtxt:
-                  spoof_rhs = (
-                      "(sed -E '"
-                      r"s/^(CONFIG_(KSU|BBG|NOMOUNT|TMPFS_XATTR|IP6_NF_NAT|WIREGUARD)[A-Z0-9_]*)=.*/# \1 is not set/; "
-                      r"s/^CONFIG_DEFAULT_BBR=y/# CONFIG_DEFAULT_BBR is not set/; "
-                      r's/^CONFIG_DEFAULT_TCP_CONG=.*/CONFIG_DEFAULT_TCP_CONG="cubic"/'
-                      "' $< | $(KGZIP) -n -f -9 > $@)"
-                  )
-                  mtxt_new, count = re.subn(
-                      r"^([ \t]*cmd_ikconfig\s*=\s*).*$",
-                      lambda m: m.group(1) + spoof_rhs,
-                      mtxt,
-                      flags=re.MULTILINE,
-                  )
-                  if count > 0:
-                      k_mk.write_text(mtxt_new, encoding="utf-8")
-                      print("Patched cmd_ikconfig stealth filter in kernel/Makefile")
           PYEOF
 
       - name: Configure S24 Ultra (oem/e3q_defconfig) and enforce all features
