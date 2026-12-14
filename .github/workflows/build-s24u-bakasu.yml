@@ -87,23 +87,143 @@ jobs:
           grep -q 'kernelsu/' drivers/Makefile || \
             echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
 
-          # Add missing ksu_handle_setresuid SUSFS inline hook required by BakaSU
+          # Print BakaSU inline_hook_check.mk and wire all required susfs_inline hooks
+          if [ -f KernelSU/kernel/tools/inline_hook_check.mk ]; then
+            echo "=== BakaSU inline_hook_check.mk ==="
+            cat KernelSU/kernel/tools/inline_hook_check.mk
+            echo "==================================="
+          fi
+
           python3 - <<'EOF'
-          import re
-          with open("kernel/sys.c", "r") as f:
-              src = f.read()
-          if "ksu_handle_setresuid(" not in src:
-              m = re.search(r'(long\s+__sys_setresuid\s*\([^)]*\)\s*\{.*?\n\n)', src, flags=re.DOTALL)
-              if not m:
-                  m = re.search(r'(long\s+__sys_setresuid\s*\([^)]*\)\s*\{)', src)
+          import os, re, glob
+
+          ksu_code = ""
+          for p in glob.glob("KernelSU/kernel/**/*.[ch]", recursive=True):
+              with open(p, "r", errors="ignore") as f:
+                  ksu_code += f.read() + "\n"
+
+          def patch_file(path, fn):
+              if not os.path.exists(path):
+                  return
+              with open(path, "r") as f:
+                  src = f.read()
+              new_src = fn(src)
+              if new_src != src:
+                  with open(path, "w") as f:
+                      f.write(new_src)
+                  print(f"Patched {path}")
+
+          # 1. kernel/sys.c -> ksu_handle_setresuid
+          def patch_sys(src):
+              if "ksu_handle_setresuid(" in src:
+                  return src
+              m = re.search(r'(long\s+__sys_setresuid\s*\([^)]*\)\s*\{)', src)
               if not m:
                   raise SystemExit("Could not find __sys_setresuid in kernel/sys.c")
               decl = "#ifdef CONFIG_KSU_SUSFS\nextern int ksu_handle_setresuid(uid_t ruid, uid_t euid, uid_t suid);\n#endif\n\n"
-              hook = "#ifdef CONFIG_KSU_SUSFS\n\tif (ksu_handle_setresuid(ruid, euid, suid))\n\t\treturn 0;\n#endif\n\n"
-              src = src[:m.start()] + decl + m.group(1) + hook + src[m.end():]
-              with open("kernel/sys.c", "w") as f:
-                  f.write(src)
-              print("Patched ksu_handle_setresuid into kernel/sys.c")
+              hook = "\n#ifdef CONFIG_KSU_SUSFS\n\tif (ksu_handle_setresuid(ruid, euid, suid))\n\t\treturn 0;\n#endif\n"
+              return src[:m.start()] + decl + m.group(1) + hook + src[m.end():]
+
+          # 2. fs/exec.c -> ksu_handle_execveat (+ ksu_handle_execveat_sucompat)
+          def patch_exec(src):
+              if "ksu_handle_execveat(" in src:
+                  return src
+              decl = (
+                  "#ifdef CONFIG_KSU_SUSFS\n"
+                  "extern bool ksu_execveat_hook __read_mostly;\n"
+                  "extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags);\n"
+                  "extern int ksu_handle_execveat_sucompat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags);\n"
+                  "#endif\n\n"
+              )
+              m = re.search(r'((?:static\s+)?int\s+do_execveat_common\s*\([^)]*\)\s*\{)', src)
+              if not m:
+                  raise SystemExit("Could not find do_execveat_common in fs/exec.c")
+              if "ksu_handle_execveat_sucompat(" in src:
+                  src = re.sub(
+                      r'ksu_handle_execveat_sucompat\s*\([^;]+\);',
+                      'if (likely(ksu_execveat_hook))\n\t\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n\telse\n\t\tksu_handle_execveat_sucompat(&fd, &filename, &argv, &envp, &flags);',
+                      src,
+                      count=1
+                  )
+                  m = re.search(r'((?:static\s+)?int\s+do_execveat_common\s*\([^)]*\)\s*\{)', src)
+                  return src[:m.start()] + decl + src[m.start():]
+              hook = (
+                  "\n#ifdef CONFIG_KSU_SUSFS\n"
+                  "\tif (likely(ksu_execveat_hook))\n"
+                  "\t\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n"
+                  "\telse\n"
+                  "\t\tksu_handle_execveat_sucompat(&fd, &filename, &argv, &envp, &flags);\n"
+                  "#endif\n"
+              )
+              return src[:m.start()] + decl + m.group(1) + hook + src[m.end():]
+
+          # 3. fs/open.c -> ksu_handle_faccessat
+          def patch_open(src):
+              if "ksu_handle_faccessat(" in src or "ksu_handle_faccessat" not in ksu_code:
+                  return src
+              m = re.search(r'(long\s+do_faccessat\s*\([^)]*\)\s*\{)', src)
+              if not m:
+                  return src
+              decl = "#ifdef CONFIG_KSU_SUSFS\nextern int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *flags);\n#endif\n\n"
+              hook = "\n#ifdef CONFIG_KSU_SUSFS\n\tksu_handle_faccessat(&dfd, &filename, &mode, &flags);\n#endif\n"
+              return src[:m.start()] + decl + m.group(1) + hook + src[m.end():]
+
+          # 4. fs/stat.c -> ksu_handle_stat
+          def patch_stat(src):
+              if "ksu_handle_stat(" in src or "ksu_handle_stat" not in ksu_code:
+                  return src
+              m = re.search(r'(int\s+vfs_fstatat\s*\([^)]*\)\s*\{)', src)
+              if not m:
+                  return src
+              decl = "#ifdef CONFIG_KSU_SUSFS\nextern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);\n#endif\n\n"
+              hook = "\n#ifdef CONFIG_KSU_SUSFS\n\tksu_handle_stat(&dfd, &filename, &flags);\n#endif\n"
+              return src[:m.start()] + decl + m.group(1) + hook + src[m.end():]
+
+          # 5. fs/read_write.c -> ksu_handle_sys_read / ksu_handle_vfs_read
+          def patch_rw(src):
+              if "ksu_handle_sys_read" in ksu_code and "ksu_handle_sys_read(" not in src:
+                  m = re.search(r'(ssize_t\s+ksys_read\s*\([^)]*\)\s*\{)', src)
+                  if m:
+                      decl = "#ifdef CONFIG_KSU_SUSFS\nextern bool ksu_vfs_read_hook __read_mostly;\nextern int ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr);\n#endif\n\n"
+                      hook = "\n#ifdef CONFIG_KSU_SUSFS\n\tif (unlikely(ksu_vfs_read_hook))\n\t\tksu_handle_sys_read(fd, &buf, &count);\n#endif\n"
+                      return src[:m.start()] + decl + m.group(1) + hook + src[m.end():]
+              if "ksu_handle_vfs_read" in ksu_code and "ksu_handle_vfs_read(" not in src:
+                  m = re.search(r'(ssize_t\s+vfs_read\s*\([^)]*\)\s*\{)', src)
+                  if m:
+                      decl = "#ifdef CONFIG_KSU_SUSFS\nextern bool ksu_vfs_read_hook __read_mostly;\nextern int ksu_handle_vfs_read(struct file **file_ptr, char __user **buf_ptr, size_t *count_ptr, loff_t **pos);\n#endif\n\n"
+                      hook = "\n#ifdef CONFIG_KSU_SUSFS\n\tif (unlikely(ksu_vfs_read_hook))\n\t\tksu_handle_vfs_read(&file, &buf, &count, &pos);\n#endif\n"
+                      return src[:m.start()] + decl + m.group(1) + hook + src[m.end():]
+              return src
+
+          # 6. drivers/input/input.c -> ksu_handle_input_handle_event
+          def patch_input(src):
+              if "ksu_handle_input_handle_event(" in src or "ksu_handle_input_handle_event" not in ksu_code:
+                  return src
+              m = re.search(r'(void\s+input_event\s*\([^)]*\)\s*\{)', src)
+              if not m:
+                  return src
+              decl = "#ifdef CONFIG_KSU_SUSFS\nextern bool ksu_input_hook __read_mostly;\nextern int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *value);\n#endif\n\n"
+              hook = "\n#ifdef CONFIG_KSU_SUSFS\n\tif (unlikely(ksu_input_hook))\n\t\tksu_handle_input_handle_event(&type, &code, &value);\n#endif\n"
+              return src[:m.start()] + decl + m.group(1) + hook + src[m.end():]
+
+          # 7. fs/devpts/inode.c -> ksu_handle_devpts
+          def patch_devpts(src):
+              if "ksu_handle_devpts(" in src or "ksu_handle_devpts" not in ksu_code:
+                  return src
+              m = re.search(r'(void\s*\*\s*devpts_get_priv\s*\([^)]*\)\s*\{)', src)
+              if not m:
+                  return src
+              decl = "#ifdef CONFIG_KSU_SUSFS\nextern int ksu_handle_devpts(struct inode *);\n#endif\n\n"
+              hook = "\n#ifdef CONFIG_KSU_SUSFS\n\tksu_handle_devpts(dentry->d_inode);\n#endif\n"
+              return src[:m.start()] + decl + m.group(1) + hook + src[m.end():]
+
+          patch_file("kernel/sys.c", patch_sys)
+          patch_file("fs/exec.c", patch_exec)
+          patch_file("fs/open.c", patch_open)
+          patch_file("fs/stat.c", patch_stat)
+          patch_file("fs/read_write.c", patch_rw)
+          patch_file("drivers/input/input.c", patch_input)
+          patch_file("fs/devpts/inode.c", patch_devpts)
           EOF
 
       - name: Integrate Bouteillepleine/NoMount-Suite
