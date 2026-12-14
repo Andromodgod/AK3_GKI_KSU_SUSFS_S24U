@@ -266,6 +266,20 @@ jobs:
               kbuild.write_text(header + "\n".join(patched_lines) + footer, encoding="utf-8")
               print(f"Patched {kbuild}")
 
+          # Fix SUSFS_LOGI_RL macro when CONFIG_KSU_SUSFS_ENABLE_LOG is disabled
+          susfs_h = root / "include/linux/susfs.h"
+          if susfs_h.is_file():
+              htxt = susfs_h.read_text(encoding="utf-8", errors="ignore")
+              if "#define SUSFS_LOGI_RL" in htxt:
+                  htxt = re.sub(
+                      r"(#define\s+SUSFS_LOGE\s*\([^)]*\)\s*\n)",
+                      r"\1#ifndef SUSFS_LOGI_RL\n#define SUSFS_LOGI_RL(fmt, ...)\n#endif\n",
+                      htxt,
+                      count=1,
+                  )
+                  susfs_h.write_text(htxt, encoding="utf-8")
+                  print("Patched SUSFS_LOGI_RL fallback in include/linux/susfs.h")
+
           for sfile in [root / "fs/susfs.c", root / "KernelSU/kernel/susfs.c"]:
               if sfile.is_file():
                   stxt = sfile.read_text(encoding="utf-8", errors="ignore")
@@ -276,9 +290,18 @@ jobs:
                       "bool susfs_is_log_enabled = true;",
                       "bool susfs_is_log_enabled = false;",
                   )
+                  if "SUSFS_LOGI_RL" in stxt_new and "#define SUSFS_LOGI_RL" not in stxt_new:
+                      inc_m = list(re.finditer(r"^#include\s+[^\n]+\n", stxt_new, flags=re.MULTILINE))
+                      if inc_m:
+                          pos = inc_m[-1].end()
+                          stxt_new = (
+                              stxt_new[:pos]
+                              + "\n#ifndef SUSFS_LOGI_RL\n#define SUSFS_LOGI_RL(fmt, ...)\n#endif\n"
+                              + stxt_new[pos:]
+                          )
                   if stxt_new != stxt:
                       sfile.write_text(stxt_new, encoding="utf-8")
-                      print(f"Disabled default SUSFS log in {sfile}")
+                      print(f"Patched {sfile} (disabled default log + SUSFS_LOGI_RL guard)")
 
           ksu_chunks = []
           for p in glob.glob(str(root / "KernelSU/kernel/**/*.[ch]"), recursive=True):
@@ -685,7 +708,7 @@ jobs:
           export ARCH=arm64
           export LLVM=1
           export LLVM_IAS=1
-          make -j$(nproc --all) O=out KCFLAGS="-Wno-error" fs/exec.o fs/stat.o fs/read_write.o fs/open.o fs/devpts/inode.o kernel/sys.o kernel/reboot.o drivers/input/input.o
+          make -j$(nproc --all) O=out KCFLAGS="-Wno-error" fs/susfs.o fs/exec.o fs/stat.o fs/read_write.o fs/open.o fs/devpts/inode.o kernel/sys.o kernel/reboot.o drivers/input/input.o
           make -j$(nproc --all) O=out KCFLAGS="-Wno-error" Image || { make -j1 O=out KCFLAGS="-Wno-error" Image; exit 1; }
 
       - name: Package AnyKernel3.zip
