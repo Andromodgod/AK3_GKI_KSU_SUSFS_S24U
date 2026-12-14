@@ -29,19 +29,39 @@ jobs:
           tar -xzf clang.tar.gz -C clang
           rm clang.tar.gz
 
-      - name: Clone WhySooooFurious kernel_e3q source
+      - name: Clone WhySooooFurious kernel_e3q with submodules
         run: |
-          git clone --depth=1 -b kernel_e3q \
+          git clone --depth=1 --recurse-submodules --shallow-submodules -b kernel_e3q \
             https://github.com/WhySooooFurious/android_kernel_samsung_sm8650.git kernel_src
 
-      - name: Replace KernelSU-Next with BakaSU
+      - name: Replace KernelSU-Next with BakaSU (preserve fs/nomount & submodules)
         working-directory: kernel_src
         run: |
+          # Materialize fs/nomount if symlinked into KernelSU-Next before cleanup
+          if [ -L fs/nomount ]; then
+            NOMOUNT_TARGET=$(readlink -f fs/nomount)
+            rm -f fs/nomount
+            cp -r "$NOMOUNT_TARGET" fs/nomount
+          fi
+
           rm -rf KernelSU KernelSU-Next drivers/kernelsu
+
+          # Fallback: populate fs/nomount if submodule was uninitialized
+          if [ ! -f fs/nomount/Kconfig ]; then
+            rm -rf fs/nomount
+            git clone --depth=1 https://github.com/maxsteeel/nomount.git nomount_tmp
+            if [ -f nomount_tmp/kernel/Kconfig ]; then
+              mv nomount_tmp/kernel fs/nomount
+            else
+              mv nomount_tmp fs/nomount
+            fi
+            rm -rf nomount_tmp fs/nomount/.git
+          fi
+
           curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/${{ github.event.inputs.bakasu_ref }}/kernel/setup.sh" \
             | bash -s "${{ github.event.inputs.bakasu_ref }}"
 
-      - name: Configure defconfig and enforce all 11 features
+      - name: Configure S24 Ultra (oem/e3q_defconfig) and enforce all features
         working-directory: kernel_src
         run: |
           export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
@@ -49,25 +69,14 @@ jobs:
           export LLVM=1
           export LLVM_IAS=1
 
-          # Load e3q defconfig / vendor config fragments from kernel_e3q
-          if [ -f arch/arm64/configs/e3q_defconfig ]; then
-            make O=out e3q_defconfig
-          elif [ -f arch/arm64/configs/vendor/e3q_defconfig ]; then
-            make O=out vendor/e3q_defconfig
-          elif [ -f arch/arm64/configs/vendor/e3q.config ]; then
-            if [ -f arch/arm64/configs/vendor/pineapple_GKI.config ]; then
-              make O=out gki_defconfig vendor/pineapple_GKI.config vendor/e3q.config
-            else
-              make O=out gki_defconfig vendor/e3q.config
-            fi
+          # Load standalone oem/e3q_defconfig or layer Samsung SM8650 + e3q fragments
+          if grep -q "^CONFIG_ARM64=y" arch/arm64/configs/oem/e3q_defconfig; then
+            make O=out oem/e3q_defconfig
           else
-            echo "Available arm64 defconfigs:"
-            find arch/arm64/configs -maxdepth 2 -type f
-            make O=out gki_defconfig
+            make O=out gki_defconfig vendor/pineapple_GKI.config oem/pineapple_sec_defconfig oem/e3q_defconfig
           fi
 
           # Enforce BakaSU + SUSFS v2.4.0, NoMount, BBG, BBRv3, TCP PLB, WireGuard, IP_SET, ntsync
-          # (F2FS/VFS tuning, standby/wakelock tweaks, and arm64 memcmp/copy are in-tree source patches)
           ./scripts/config --file out/.config \
             -e CONFIG_KSU \
             -e CONFIG_KSU_SUSFS \
@@ -93,7 +102,7 @@ jobs:
 
           make O=out olddefconfig
 
-          # Output resolved Kconfig verification table to GitHub Actions Summary
+          # Print Kconfig verification summary
           {
             echo "### S24 Ultra (`e3q`) BakaSU Feature Verification"
             echo "| Kconfig Symbol | Resolved Value |"
