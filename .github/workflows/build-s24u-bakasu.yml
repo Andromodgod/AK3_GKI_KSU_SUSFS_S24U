@@ -11,6 +11,10 @@ on:
         description: "BakaSU branch, tag, or commit hash (default: main)"
         required: true
         default: "main"
+      susfs_branch:
+        description: "simonpunk/susfs4ksu branch (default: gki-android14-6.1)"
+        required: true
+        default: "gki-android14-6.1"
       nomount_ref:
         description: "NoMount-Suite release tag or 'latest'"
         required: true
@@ -33,7 +37,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y bc bison build-essential ccache curl dwarves flex git \
-            libelf-dev libssl-dev perl python3 rsync zip unzip cpio lz4 zstd
+            libelf-dev libssl-dev perl python3 rsync zip unzip cpio lz4 zstd patch
 
       - name: Download AOSP Clang toolchain
         run: |
@@ -66,6 +70,26 @@ jobs:
           fi
           sed -i '/fs\/nomount\/Kconfig/d' fs/Kconfig || true
           sed -i '/nomount\//d' fs/Makefile || true
+
+      - name: Integrate simonpunk/susfs4ksu
+        env:
+          SUSFS_BRANCH_INPUT: ${{ github.event.inputs.susfs_branch }}
+        run: |
+          set -ex
+          git clone --depth=1 -b "$SUSFS_BRANCH_INPUT" https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu
+          cp -rf susfs4ksu/kernel_patches/fs/* kernel_src/fs/
+          cp -rf susfs4ksu/kernel_patches/include/linux/* kernel_src/include/linux/
+
+          cd kernel_src
+          PATCH_FILE=$(ls ../susfs4ksu/kernel_patches/50_add_susfs_in_gki-android14-6.1*.patch | head -n1)
+          [ -f "$PATCH_FILE" ] || { echo "SUSFS patch file not found"; exit 1; }
+          echo "Applying SUSFS patch: $PATCH_FILE"
+
+          if ! patch -p1 --fuzz=3 --forward --no-backup-if-mismatch < "$PATCH_FILE"; then
+            echo "=== Rejected SUSFS hunks ==="
+            find . -name '*.rej' -exec head -n 100 {} + || true
+            exit 1
+          fi
 
       - name: Integrate Bouteillepleine/NoMount-Suite
         uses: ./ak3_fork/.github/actions/add-nomount
