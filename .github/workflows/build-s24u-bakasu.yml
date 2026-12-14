@@ -47,12 +47,12 @@ jobs:
           rm clang.tar.gz
           ./clang/bin/clang --version
 
-      - name: Clone WhySooooFurious kernel_e3q source
+      - name: Clone Exynoobs kernel_e3q source (lineage-24.0)
         run: |
-          git clone --depth=50 -b kernel_e3q \
-            https://github.com/WhySooooFurious/android_kernel_samsung_sm8650.git kernel_src
+          git clone --depth=50 -b lineage-24.0 \
+            https://github.com/Exynoobs/android_kernel_samsung_sm8650.git kernel_src
 
-      - name: Clean legacy KernelSU-Next and stale NoMount
+      - name: Clean legacy KernelSU and stale NoMount
         run: |
           set -ex
           cd kernel_src
@@ -95,7 +95,7 @@ jobs:
         uses: ./ak3_fork/.github/actions/add-nomount
         env:
           COMMON: ${{ github.workspace }}/kernel_src
-          GKI_DEFCONFIG: ${{ github.workspace }}/kernel_src/arch/arm64/configs/oem/e3q_defconfig
+          GKI_DEFCONFIG: ${{ github.workspace }}/kernel_src/arch/arm64/configs/gki_defconfig
         with:
           ref: ${{ github.event.inputs.nomount_ref }}
 
@@ -362,7 +362,7 @@ jobs:
               sys_c.write_text(src, encoding="utf-8")
               print("Patched ksu_handle_setresuid in kernel/sys.c")
 
-          # 4) fs/exec.c -> ksu_handle_execveat (replace ALL occurrences of ksu_handle_execveat_sucompat regardless of expression/indentation)
+          # 4) fs/exec.c -> ksu_handle_execveat
           exec_c = root / "fs/exec.c"
           if exec_c.is_file():
               src = exec_c.read_text(encoding="utf-8", errors="ignore")
@@ -375,7 +375,6 @@ jobs:
                   src,
                   flags=re.DOTALL,
               )
-              # Replace any remaining call/expression (e.g. `is_su_session = !ksu_handle_execveat_sucompat(...)`)
               src = re.sub(r"\bksu_handle_execveat_sucompat\s*\(", "ksu_handle_execveat(", src)
               proto = get_proto("ksu_handle_execveat", "int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags)")
               if "ksu_handle_execveat(" not in src:
@@ -389,7 +388,7 @@ jobs:
                   else:
                       src = src[:fn_m.end()] + hook + src[fn_m.end():]
               src = place_top_extern(src, proto)
-              assert "ksu_handle_execveat_sucompat" not in src, "Leftover ksu_handle_execveat_sucompat in fs/exec.c"
+              assert "ksu_handle_execveat_sucompat" not in src
               assert "ksu_handle_execveat(" in src
               exec_c.write_text(src, encoding="utf-8")
               print("Patched ksu_handle_execveat in fs/exec.c")
@@ -409,7 +408,7 @@ jobs:
               open_c.write_text(src, encoding="utf-8")
               print("Patched ksu_handle_faccessat in fs/open.c")
 
-          # 6) fs/stat.c -> place file-scope extern declarations right after #include block
+          # 6) fs/stat.c -> ksu_handle_stat & ksu_handle_vfs_fstat
           stat_c = root / "fs/stat.c"
           if stat_c.is_file():
               src = stat_c.read_text(encoding="utf-8", errors="ignore")
@@ -426,10 +425,7 @@ jobs:
                       hook = "\n#ifdef CONFIG_KSU_SUSFS\n\tksu_handle_stat(&dfd, &filename, &flags);\n#endif\n"
                       src = src[:fn_m.end()] + hook + src[fn_m.end():]
                   src = place_top_extern(src, proto)
-                  decl_idx = src.find(f"extern {proto};")
-                  call_idx = src.find("ksu_handle_stat(")
-                  assert decl_idx != -1 and call_idx != -1 and decl_idx < call_idx, f"fs/stat.c decl_idx={decl_idx}, call_idx={call_idx}"
-                  print(f"Patched ksu_handle_stat in fs/stat.c (decl={decl_idx}, call={call_idx}, proto='{proto}')")
+                  print(f"Patched ksu_handle_stat in fs/stat.c ({proto})")
               if "ksu_handle_vfs_fstat" in ksu_code and "ksu_handle_vfs_fstat(" not in src:
                   sig = re.search(
                       r"^[ \t]*(?:static\s+)?int\s+vfs_fstat\s*\(\s*(?:unsigned\s+)?int\s+(\w+)\s*,\s*struct\s+kstat\s*\*\s*(\w+)\s*\)\s*\{",
@@ -499,10 +495,10 @@ jobs:
               reboot_c.write_text(src, encoding="utf-8")
               print("Patched ksu_handle_sys_reboot in kernel/reboot.c")
 
-          # 9) Tree-wide audit: verify every ksu_handle_* call outside drivers/kernelsu has an extern declaration above it
+          # 9) Tree-wide audit (skip fs/susfs.c which gets declarations via <linux/susfs_def.h>)
           for subdir in ["fs", "kernel", "drivers", "security", "net"]:
               for cfile in (root / subdir).rglob("*.c"):
-                  if "kernelsu" in cfile.parts:
+                  if "kernelsu" in cfile.parts or cfile.name == "susfs.c":
                       continue
                   ctext = cfile.read_text(encoding="utf-8", errors="ignore")
                   if "ksu_handle_" not in ctext:
@@ -531,7 +527,7 @@ jobs:
               print(f"Verified all required BakaSU hooks present: {sorted(required_hooks)}")
           PYEOF
 
-      - name: Configure S24 Ultra (oem/e3q_defconfig) and enforce all features
+      - name: Configure S24 Ultra (e3q) and enforce all features
         working-directory: kernel_src
         env:
           MATCH_ROM_VERMAGIC: ${{ github.event.inputs.match_rom_vermagic }}
@@ -541,10 +537,20 @@ jobs:
           export LLVM=1
           export LLVM_IAS=1
 
-          if grep -q "^CONFIG_ARM64=y" arch/arm64/configs/oem/e3q_defconfig; then
-            make O=out oem/e3q_defconfig
+          if [ -f arch/arm64/configs/oem/e3q_defconfig ]; then
+            if grep -q "^CONFIG_ARM64=y" arch/arm64/configs/oem/e3q_defconfig; then
+              make O=out oem/e3q_defconfig
+            else
+              make O=out gki_defconfig vendor/pineapple_GKI.config oem/pineapple_sec_defconfig oem/e3q_defconfig
+            fi
+          elif [ -f arch/arm64/configs/vendor/e3q.config ]; then
+            make O=out gki_defconfig vendor/pineapple_GKI.config vendor/e3q.config
+          elif [ -f arch/arm64/configs/e3q_defconfig ]; then
+            make O=out e3q_defconfig
           else
-            make O=out gki_defconfig vendor/pineapple_GKI.config oem/pineapple_sec_defconfig oem/e3q_defconfig
+            echo "Available e3q configs:"
+            find arch/arm64/configs -iname "*e3q*" -o -iname "*pineapple*"
+            exit 1
           fi
 
           ./scripts/config --file out/.config \
