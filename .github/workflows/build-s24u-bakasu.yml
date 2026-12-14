@@ -20,7 +20,7 @@ on:
         required: true
         default: "latest"
       match_rom_vermagic:
-        description: "Lock version string to 6.1.177-gbffc5f4c for PixelOS modules"
+        description: "Lock version string suffix to -gbffc5f4c for PixelOS modules"
         type: boolean
         default: true
 
@@ -266,42 +266,39 @@ jobs:
               kbuild.write_text(header + "\n".join(patched_lines) + footer, encoding="utf-8")
               print(f"Patched {kbuild}")
 
-          # Fix SUSFS_LOGI_RL macro when CONFIG_KSU_SUSFS_ENABLE_LOG is disabled
+          # Unconditionally ensure SUSFS_LOGI_RL is defined even when CONFIG_KSU_SUSFS_ENABLE_LOG is off
+          rl_guard = "\n#ifndef SUSFS_LOGI_RL\n#define SUSFS_LOGI_RL(fmt, ...)\n#endif\n"
           susfs_h = root / "include/linux/susfs.h"
           if susfs_h.is_file():
               htxt = susfs_h.read_text(encoding="utf-8", errors="ignore")
-              if "#define SUSFS_LOGI_RL" in htxt:
-                  htxt = re.sub(
-                      r"(#define\s+SUSFS_LOGE\s*\([^)]*\)\s*\n)",
-                      r"\1#ifndef SUSFS_LOGI_RL\n#define SUSFS_LOGI_RL(fmt, ...)\n#endif\n",
-                      htxt,
-                      count=1,
-                  )
-                  susfs_h.write_text(htxt, encoding="utf-8")
-                  print("Patched SUSFS_LOGI_RL fallback in include/linux/susfs.h")
+              htxt = re.sub(
+                  r"(#endif\s*(?:/\*.*?\*/)?\s*)$",
+                  rl_guard + r"\1",
+                  htxt,
+                  count=1,
+              )
+              susfs_h.write_text(htxt, encoding="utf-8")
+              print("Added SUSFS_LOGI_RL fallback to include/linux/susfs.h")
 
           for sfile in [root / "fs/susfs.c", root / "KernelSU/kernel/susfs.c"]:
               if sfile.is_file():
                   stxt = sfile.read_text(encoding="utf-8", errors="ignore")
-                  stxt_new = stxt.replace(
+                  stxt = stxt.replace(
                       "bool susfs_is_log_enabled __read_mostly = true;",
                       "bool susfs_is_log_enabled __read_mostly = false;",
                   ).replace(
                       "bool susfs_is_log_enabled = true;",
                       "bool susfs_is_log_enabled = false;",
                   )
-                  if "SUSFS_LOGI_RL" in stxt_new and "#define SUSFS_LOGI_RL" not in stxt_new:
-                      inc_m = list(re.finditer(r"^#include\s+[^\n]+\n", stxt_new, flags=re.MULTILINE))
-                      if inc_m:
-                          pos = inc_m[-1].end()
-                          stxt_new = (
-                              stxt_new[:pos]
-                              + "\n#ifndef SUSFS_LOGI_RL\n#define SUSFS_LOGI_RL(fmt, ...)\n#endif\n"
-                              + stxt_new[pos:]
-                          )
-                  if stxt_new != stxt:
-                      sfile.write_text(stxt_new, encoding="utf-8")
-                      print(f"Patched {sfile} (disabled default log + SUSFS_LOGI_RL guard)")
+                  inc_matches = list(re.finditer(r"^#include\s+[^\n]+\n", stxt, flags=re.MULTILINE))
+                  if inc_matches:
+                      pos = inc_matches[-1].end()
+                      stxt = stxt[:pos] + rl_guard + stxt[pos:]
+                  else:
+                      stxt = rl_guard + stxt
+                  assert "#define SUSFS_LOGI_RL" in stxt, f"Failed to inject SUSFS_LOGI_RL into {sfile}"
+                  sfile.write_text(stxt, encoding="utf-8")
+                  print(f"Patched {sfile} (disabled default log + verified SUSFS_LOGI_RL guard)")
 
           ksu_chunks = []
           for p in glob.glob(str(root / "KernelSU/kernel/**/*.[ch]"), recursive=True):
@@ -723,7 +720,7 @@ jobs:
           sed -i 's|^BLOCK=.*|BLOCK=auto;|g' ak3_pack/anykernel.sh
           sed -i 's|^IS_SLOT_DEVICE=.*|IS_SLOT_DEVICE=0;|g' ak3_pack/anykernel.sh
           cp kernel_src/out/arch/arm64/boot/Image ak3_pack/Image
-          cd ak3_pack && zip -r9 "$GITHUB_WORKSPACE/AnyKernel3-BakaSU-e3q.zip" *
+          cd ak3_pack && zip -r9 "$GITHUB_WORKSPACE/AnyKernel3-BakaSU-e3q.zip" . -x '*.git*'
 
       - name: Upload AnyKernel3 artifact
         uses: actions/upload-artifact@v4
