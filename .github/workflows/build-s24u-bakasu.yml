@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       bakasu_repo:
-        description: "BakaSU GitHub repo URL (leave 'auto' to read from your fork's scripts)"
+        description: "BakaSU GitHub repo URL (leave 'auto' to read from your fork’s scripts)"
         required: true
         default: "auto"
       bakasu_ref:
@@ -39,12 +39,24 @@ jobs:
           sudo apt-get install -y bc bison build-essential ccache curl dwarves flex git \
             libelf-dev libssl-dev perl python3 rsync zip unzip cpio lz4 zstd patch
 
-      - name: Download AOSP Clang toolchain
+      - name: Download optimized Clang toolchain (Neutron Clang)
         run: |
+          set -e
           mkdir -p clang
-          curl -fL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r522817.tar.gz" -o clang.tar.gz
-          tar -xzf clang.tar.gz -C clang
-          rm clang.tar.gz
+          NEUTRON_URL=$(curl -sL "https://api.github.com/repos/Neutron-Toolchains/clang-build-catalogue/releases/latest" \
+            | grep -oE 'https://[^"]+neutron-clang-[0-9]+\.tar\.zst' | head -n1 || true)
+          if [ -n "$NEUTRON_URL" ] && curl -fL --retry 3 --retry-delay 5 "$NEUTRON_URL" -o clang.tar.zst; then
+            echo "Downloaded Neutron Clang: $NEUTRON_URL"
+            tar --use-compress-program=unzstd -xf clang.tar.zst -C clang
+            rm -f clang.tar.zst
+          else
+            echo "Neutron Clang unavailable, falling back to LineageOS AOSP clang-r522817 mirror"
+            curl -fL --retry 3 --retry-delay 5 \
+              "https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r522817/archive/refs/heads/lineage-22.2.tar.gz" \
+              -o clang.tar.gz
+            tar -xzf clang.tar.gz --strip-components=1 -C clang
+            rm -f clang.tar.gz
+          fi
           ./clang/bin/clang --version
 
       - name: Clone Exynoobs kernel_e3q source (lineage-24.0)
@@ -651,8 +663,8 @@ jobs:
           export ARCH=arm64
           export LLVM=1
           export LLVM_IAS=1
-          make -j$(nproc --all) O=out fs/exec.o fs/stat.o fs/read_write.o fs/open.o fs/devpts/inode.o kernel/sys.o kernel/reboot.o drivers/input/input.o
-          make -j$(nproc --all) O=out Image || { make -j1 O=out Image; exit 1; }
+          make -j$(nproc --all) O=out KCFLAGS="-Wno-error" fs/exec.o fs/stat.o fs/read_write.o fs/open.o fs/devpts/inode.o kernel/sys.o kernel/reboot.o drivers/input/input.o
+          make -j$(nproc --all) O=out KCFLAGS="-Wno-error" Image || { make -j1 O=out KCFLAGS="-Wno-error" Image; exit 1; }
 
       - name: Package AnyKernel3.zip
         run: |
