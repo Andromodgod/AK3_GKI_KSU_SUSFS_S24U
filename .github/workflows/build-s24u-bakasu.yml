@@ -26,7 +26,7 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout AnyKernel3 fork
         uses: actions/checkout@v4
@@ -49,8 +49,10 @@ jobs:
             echo "Downloaded Neutron Clang: $NEUTRON_URL"
             tar --use-compress-program=unzstd -xf clang.tar.zst -C clang
             rm -f clang.tar.zst
-          else
-            echo "Neutron Clang unavailable, falling back to LineageOS AOSP clang-r522817 mirror"
+          fi
+          if ! ./clang/bin/clang --version >/dev/null 2>&1; then
+            echo "Neutron Clang unavailable or incompatible, falling back to LineageOS AOSP clang-r522817 mirror"
+            rm -rf clang/*
             curl -fL --retry 3 --retry-delay 5 \
               "https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r522817/archive/refs/heads/lineage-22.2.tar.gz" \
               -o clang.tar.gz
