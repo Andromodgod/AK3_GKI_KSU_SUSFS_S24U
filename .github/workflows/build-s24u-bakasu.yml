@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       bakasu_repo:
-        description: "BakaSU GitHub repo URL (leave 'auto' to read from your fork’s scripts)"
+        description: "BakaSU GitHub repo URL (leave 'auto' to read from your fork's scripts)"
         required: true
         default: "auto"
       bakasu_ref:
@@ -362,7 +362,7 @@ jobs:
               sys_c.write_text(src, encoding="utf-8")
               print("Patched ksu_handle_setresuid in kernel/sys.c")
 
-          # 4) fs/exec.c -> ksu_handle_execveat
+          # 4) fs/exec.c -> ksu_handle_execveat (replace ALL occurrences of ksu_handle_execveat_sucompat regardless of expression/indentation)
           exec_c = root / "fs/exec.c"
           if exec_c.is_file():
               src = exec_c.read_text(encoding="utf-8", errors="ignore")
@@ -375,12 +375,8 @@ jobs:
                   src,
                   flags=re.DOTALL,
               )
-              src = re.sub(
-                  r"^[ \t]*ksu_handle_execveat_sucompat\s*\([^;]+\)\s*;",
-                  "\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);",
-                  src,
-                  flags=re.MULTILINE,
-              )
+              # Replace any remaining call/expression (e.g. `is_su_session = !ksu_handle_execveat_sucompat(...)`)
+              src = re.sub(r"\bksu_handle_execveat_sucompat\s*\(", "ksu_handle_execveat(", src)
               proto = get_proto("ksu_handle_execveat", "int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags)")
               if "ksu_handle_execveat(" not in src:
                   fn_m = re.search(r"(^[ \t]*(?:static\s+)?int\s+do_execveat_common\s*\([^)]*\)\s*\{)", src, flags=re.MULTILINE)
@@ -393,6 +389,7 @@ jobs:
                   else:
                       src = src[:fn_m.end()] + hook + src[fn_m.end():]
               src = place_top_extern(src, proto)
+              assert "ksu_handle_execveat_sucompat" not in src, "Leftover ksu_handle_execveat_sucompat in fs/exec.c"
               assert "ksu_handle_execveat(" in src
               exec_c.write_text(src, encoding="utf-8")
               print("Patched ksu_handle_execveat in fs/exec.c")
@@ -502,7 +499,23 @@ jobs:
               reboot_c.write_text(src, encoding="utf-8")
               print("Patched ksu_handle_sys_reboot in kernel/reboot.c")
 
-          # 9) Pre-flight check against BakaSU inline_hook_check.mk
+          # 9) Tree-wide audit: verify every ksu_handle_* call outside drivers/kernelsu has an extern declaration above it
+          for subdir in ["fs", "kernel", "drivers", "security", "net"]:
+              for cfile in (root / subdir).rglob("*.c"):
+                  if "kernelsu" in cfile.parts:
+                      continue
+                  ctext = cfile.read_text(encoding="utf-8", errors="ignore")
+                  if "ksu_handle_" not in ctext:
+                      continue
+                  called = set(re.findall(r"\b(ksu_handle_[a-zA-Z0-9_]+)\s*\(", ctext))
+                  for fn in sorted(called):
+                      decl_m = re.search(rf"\bextern\b[^;]*\b{fn}\s*\(", ctext)
+                      call_m = re.search(rf"(?<!extern\s)\b{fn}\s*\(", ctext)
+                      if call_m and (not decl_m or decl_m.start() > call_m.start()):
+                          raise SystemExit(f"AUDIT FAILED: {cfile} calls {fn}() without a preceding extern declaration")
+                  print(f"Audit OK: {cfile.relative_to(root)} -> {sorted(called)}")
+
+          # 10) Pre-flight check against BakaSU inline_hook_check.mk
           ihc = root / "KernelSU/kernel/tools/inline_hook_check.mk"
           if ihc.is_file():
               ihc_txt = ihc.read_text(encoding="utf-8", errors="ignore")
@@ -632,6 +645,7 @@ jobs:
           export ARCH=arm64
           export LLVM=1
           export LLVM_IAS=1
+          make -j$(nproc --all) O=out fs/exec.o fs/stat.o fs/read_write.o fs/open.o fs/devpts/inode.o kernel/sys.o kernel/reboot.o drivers/input/input.o
           make -j$(nproc --all) O=out Image || { make -j1 O=out Image; exit 1; }
 
       - name: Package AnyKernel3.zip
